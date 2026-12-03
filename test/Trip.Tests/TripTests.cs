@@ -107,10 +107,26 @@ public sealed class TripTests
     }
 
     [Fact]
-    public async Task WorkerSurfacesProviderFailureInsteadOfSavingSuccess()
+    public async Task WorkerRetriesTransientFailureWithBackoffBeforeFailing()
     {
         var store = new MemoryStore();
         await new TripService(store).SubmitAsync("Praha", default);
+        var worker = new TripWorker(store, new Runner(true), NullLogger<TripWorker>.Instance);
+        await worker.ProcessNextAsync(default);
+        Assert.Equal("queued", store.Job!.Status);
+        Assert.Null(store.Job.Error);
+        Assert.Equal(TimeSpan.FromSeconds(60), store.Delay);
+        Assert.Contains(store.Job.DebugEvents!, e => e.Message.Contains("Pokus 1 z 3 selhal"));
+        Assert.NotNull(store.Lease);
+        Assert.Equal(1, worker.Status.Retried);
+    }
+
+    [Fact]
+    public async Task WorkerSurfacesProviderFailureOnLastAttemptInsteadOfSavingSuccess()
+    {
+        var store = new MemoryStore();
+        await new TripService(store).SubmitAsync("Praha", default);
+        store.Lease = store.Lease! with { DequeueCount = TripWorker.MaxAttempts };
         var worker = new TripWorker(store, new Runner(true), NullLogger<TripWorker>.Instance);
         await worker.ProcessNextAsync(default);
         Assert.Equal("failed", store.Job!.Status);
@@ -118,6 +134,31 @@ public sealed class TripTests
         Assert.Contains(store.Job.DebugEvents!, e => e.Message.Contains("Zpracovani selhalo"));
         Assert.Null(store.Result);
         Assert.Null(store.Lease);
+        Assert.Null(store.Delay);
+        Assert.Equal(1, worker.Status.Failed);
+    }
+
+    [Fact]
+    public async Task SubmissionWakesIdleWorker()
+    {
+        var signal = new TripSignal();
+        await new TripService(new MemoryStore(), signal).SubmitAsync("Praha", default);
+        Assert.True(await signal.WaitAsync(TimeSpan.FromSeconds(5), default));
+        Assert.False(await signal.WaitAsync(TimeSpan.FromMilliseconds(50), default));
+    }
+
+    [Fact]
+    public void EffectiveHermesConfigurationRejectsMigratedDelegationLimits()
+    {
+        var path = Path.GetTempFileName();
+        try
+        {
+            File.Copy(Path.Combine(AppContext.BaseDirectory, "hermes", "sandbox-config.yaml"), path, true);
+            Assert.Equal(3, Runtime.ValidateEffectiveConfiguration(path)["max_concurrent_children"]);
+            File.WriteAllText(path, File.ReadAllText(path).Replace("max_concurrent_children: 3", "max_concurrent_children: 10"));
+            Assert.Throws<InvalidDataException>(() => Runtime.ValidateEffectiveConfiguration(path));
+        }
+        finally { File.Delete(path); }
     }
 
     [Fact]
@@ -191,7 +232,13 @@ public sealed class TripTests
         Assert.Contains("pollStatus", await client.GetStringAsync("/app.js"));
         Assert.Equal(HttpStatusCode.Unauthorized,
             (await client.PostAsJsonAsync("/api/trips", new { requestText = "Praha" })).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await client.GetAsync("/api/diagnostics")).StatusCode);
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", new string('k', 40));
+        using (var diagnostics = JsonDocument.Parse(await client.GetStringAsync("/api/diagnostics")))
+        {
+            Assert.True(diagnostics.RootElement.GetProperty("gateway").GetProperty("running").GetBoolean());
+            Assert.Equal(3, diagnostics.RootElement.GetProperty("worker").GetProperty("maxAttempts").GetInt32());
+        }
         Assert.Equal(HttpStatusCode.BadRequest,
             (await client.PostAsJsonAsync("/api/trips", new { requestText = " " })).StatusCode);
         Assert.Equal(HttpStatusCode.BadRequest,
@@ -261,6 +308,8 @@ public sealed class MemoryStore : ITripStore
         DebugEvents = debugEvents?.ToArray() ?? Job!.DebugEvents }; return Task.CompletedTask; }
     public Task<QueueLease?> ReceiveAsync(CancellationToken token) => Task.FromResult(Lease);
     public Task<QueueLease> RenewAsync(QueueLease lease, CancellationToken token) => Task.FromResult(lease);
+    public TimeSpan? Delay;
+    public Task DelayAsync(QueueLease lease, TimeSpan delay, CancellationToken token) { Delay = delay; return Task.CompletedTask; }
     public Task DeleteAsync(QueueLease lease, CancellationToken token) { Lease = null; return Task.CompletedTask; }
     public Task<string> SaveResultAsync(string id, string result, CancellationToken token)
     { Result = result; return Task.FromResult(id + ".md"); }

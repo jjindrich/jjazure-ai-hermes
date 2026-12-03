@@ -1,14 +1,26 @@
 using System.Diagnostics;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
+using System.Text.RegularExpressions;
 
 namespace Trip;
 
 public sealed class Runtime : IDisposable
 {
+    public const int HermesConfigVersion = 52;
+    public static readonly IReadOnlyDictionary<string, int> ExpectedLimits = new Dictionary<string, int>
+    {
+        ["context_length"] = 64000, ["max_concurrent_children"] = 3, ["max_spawn_depth"] = 1
+    };
     public required string IntakeKey { get; init; }
     public required string HermesKey { get; init; }
     public Process? Gateway { get; private set; }
+    public IReadOnlyDictionary<string, int>? EffectiveLimits { get; private set; }
+    public DateTimeOffset StartedAt { get; } = DateTimeOffset.UtcNow;
+    public bool GatewayRunning
+    {
+        get { try { return Gateway is null || !Gateway.HasExited; } catch (InvalidOperationException) { return false; } }
+    }
 
     public static async Task<Runtime> StartAsync(CancellationToken token)
     {
@@ -41,7 +53,12 @@ public sealed class Runtime : IDisposable
                 try
                 {
                     using var response = await http.GetAsync("http://127.0.0.1:8642/v1/models", deadline.Token);
-                    if (response.IsSuccessStatusCode) return runtime;
+                    if (response.IsSuccessStatusCode)
+                    {
+                        runtime.EffectiveLimits = ValidateEffectiveConfiguration(
+                            Path.Combine(Environment.GetEnvironmentVariable("HERMES_HOME")!, "config.yaml"));
+                        return runtime;
+                    }
                 }
                 catch (HttpRequestException) { }
                 catch (OperationCanceledException) when (!deadline.IsCancellationRequested) { }
@@ -73,6 +90,23 @@ public sealed class Runtime : IDisposable
             !lines.Contains("  max_spawn_depth: 1") ||
             !lines.Contains("  max_concurrent_children: 3"))
             throw new InvalidDataException("Hermes requires the 64000-token context and one batch of three leaf agents.");
+        // Pinning the schema version prevents Hermes migrations from rewriting delegation defaults.
+        if (!lines.Contains($"_config_version: {HermesConfigVersion}"))
+            throw new InvalidDataException($"Hermes configuration must be pinned to schema {HermesConfigVersion}.");
+    }
+
+    public static IReadOnlyDictionary<string, int> ValidateEffectiveConfiguration(string path)
+    {
+        var text = File.ReadAllText(path);
+        var limits = ExpectedLimits.Keys.ToDictionary(k => k, k =>
+        {
+            var match = Regex.Match(text, $@"^\s+{k}:\s*(\d+)\s*$", RegexOptions.Multiline);
+            return match.Success ? int.Parse(match.Groups[1].Value) : -1;
+        });
+        var wrong = limits.Where(l => l.Value != ExpectedLimits[l.Key]).Select(l => $"{l.Key}={l.Value}").ToArray();
+        if (wrong.Length > 0)
+            throw new InvalidDataException($"Hermes rewrote effective limits: {string.Join(", ", wrong)}.");
+        return limits;
     }
 
     public void Dispose()

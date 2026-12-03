@@ -158,7 +158,36 @@ Cíl: subscription `JJAzDev Internal1`
 resource group `rg-jjsandbox`, existující Sandbox Group `jjsandbox-gr1`.
 Jde o ACA Sandbox, nikoli běžnou Azure Container App.
 
-**Ověřené nasazení 4. 11. 2026:**
+**Aktuální nasazení 3. 12. 2026 (provoz a stabilita):**
+[webový formulář](https://0b64796f-57b6-40d3-998a-87cb129772ed--8080.swedencentral.adcproxy.io),
+sandbox `0b64796f-57b6-40d3-998a-87cb129772ed`, disk
+`efd8368f-c54b-40d6-a48f-fabba63f0590`. Skutečná úloha
+`9f13748f-8f9a-454c-8d50-781b5fac014f` skončila `completed` (5 201 znaků).
+Předchozí instance `6bb89cef-…` a `3bad566b-…` zůstávají zastavené pro rollback
+(`aca sandbox resume --id <ID>`).
+
+### Provozní funkce v ACA Sandboxu
+
+- **Supervisor** `infra/trip-supervisor.sh` je entrypoint: při pádu restartuje
+  `Trip.dll` s backoffem 5–120 s, předtím ukončí osiřelou Hermes Gateway
+  a zapisuje do `/opt/data/logs/supervisor.log`.
+- **Health**: `/healthz` vrací 503, pokud Gateway skončila nebo worker
+  nepolluje déle než 2 minuty.
+- **Diagnostika**: autentizované `GET /api/diagnostics` vrací verzi (git SHA),
+  uptime, stav a limity Gateway, statistiky workeru a volné místo na disku.
+- **Retry**: neúspěšná úloha se opakuje až 3× s odstupem 60 s × pokus
+  (viditelnost zprávy ve frontě); nevalidní zprávy se z fronty odstraní a zalogují.
+- **Worker** po odeslání úlohy probudí čekání okamžitě, jinak polluje adaptivně 3–30 s.
+- **Logy**: rotovaný `trip.log` (5 MB × 3) v `TRIP_LOG_DIR`, ASP.NET jen od Warning.
+- **Hermes konfigurace** je připnutá na `_config_version: 52`, takže migrace
+  nepřepíše limity delegace. Po startu se ověřují efektivní hodnoty.
+  Auto-update, curator a plugin update-check jsou vypnuté, sessions se mažou po 30 dnech.
+- **Egress policy**: výchozí Allow, Deny pro `management.azure.com`
+  a `*.azuredevcompute.io` (`-EgressDeny`, `-SkipEgressPolicy`).
+  Kontrola: `aca sandbox egress decisions --id <ID>`.
+- **Detailed metrics** jsou zapnuté na skupině (`aca sandboxgroup detailed-metrics enable`).
+
+**Starší nasazení 4. 11. 2026:**
 [webový formulář](https://3bad566b-e007-43b0-9522-8d2d44a0d128--8080.swedencentral.adcproxy.io).
 [Hotový testovací výsledek](https://3bad566b-e007-43b0-9522-8d2d44a0d128--8080.swedencentral.adcproxy.io/?trip=27a5710f-6213-4eed-832f-f7fb016de20d)
 obnovíš zadáním stejného klíče a kliknutím na **Obnovit sledování**.
@@ -194,8 +223,16 @@ aca sandboxgroup network create --group jjsandbox-gr1 --name jjsandbox-trip `
 
 .\infra\build-trip-image.ps1
 aca sandboxgroup disk create --source . --name hermes-trip --group jjsandbox-gr1
-.\infra\deploy-trip-sandbox.ps1 -DiskId "<vrácené disk ID>"
+.\infra\deploy-trip-sandbox.ps1 -DiskId "<vrácené disk ID>" -ReplaceSandboxId "<běžící sandbox>"
 ```
+
+Deploy je blue/green: vytvoří nový sandbox, počká na interní `/healthz`,
+vystaví port 8080, nastaví egress policy, ověří veřejný health a teprve
+pak zastaví nahrazovanou instanci (ponechá ji pro rollback).
+Bez lokálního Dockeru stačí `dotnet publish` do `.build/publish`
+a `aca sandboxgroup disk create --source .` sestaví Dockerfile v cloudu.
+Pokud chybí `config-secret\runtime.json`, `-SecretsFromSandboxId <ID>`
+převezme secrets z běžícího sandboxu pouze v paměti.
 
 Deployment helper čte chráněnou lokální konfiguraci
 `config-secret\runtime.json` v kořeni tohoto pracovního stromu s položkami
@@ -222,9 +259,11 @@ Po ověření vystav pouze tento port:
 ```powershell
 aca sandbox port add --id "<sandbox ID>" --group jjsandbox-gr1 --port 8080 --anonymous
 .\infra\test-trip.ps1 -BaseUrl "https://<vrácený hostname>"
+# nebo bez runtime.json:
+.\infra\test-trip.ps1 -BaseUrl "https://<vrácený hostname>" -SecretsFromSandboxId "<sandbox ID>"
 ```
 
-Smoke test ověří formulář, health, odmítnutí požadavku bez klíče a skutečnou
+Smoke test ověří formulář, health, diagnostiku, odmítnutí požadavku bez klíče a skutečnou
 úlohu až do uloženého `completed`. Volba `-ExistingJobId` ověří uložený
 výsledek bez opakovaného odeslání zadání. Konkrétní průběh deploymentu
 a poslední důkazy jsou v `.azure/deployment-plan.md`.
