@@ -1,4 +1,4 @@
-_config_version: 12
+_config_version: 52
 model:
   provider: copilot
   default: gpt-4.1
@@ -15,3 +15,15 @@ delegation:
   max_spawn_depth: 1
   max_iterations: 8
   inherit_mcp_toolsets: false
+plugins:
+  enabled:
+    - github-copilot
+  disabled: []
+  auto_update_check_hours: 0
+sessions:
+  auto_prune: true
+  retention_days: 30
+curator:
+  enabled: false
+updates:
+  check: false

@@ -2,6 +2,35 @@
 
 > **Status:** Deployed and verified
 
+## ACA Sandbox operations and stability update (2026-12-03)
+
+Scope: code review plus app-only blue/green replacement in the existing group,
+network and Storage. No Bicep, DNS, identity or RBAC changes.
+
+Changes: supervisor entrypoint with restart backoff and orphan Gateway cleanup;
+health 503 on dead Gateway or stale worker; authenticated `/api/diagnostics`;
+queue retries (3 attempts, 60 s × attempt) and poison-message removal; immediate
+worker wake-up on submit; rotating `trip.log`; Hermes config pinned to version 52
+with effective limit validation; deploy script automates health wait, port,
+egress policy and stopping the replaced sandbox; `-SecretsFromSandboxId` for
+deploy and test scripts (in-memory only). Group detailed metrics enabled.
+
+Evidence:
+- 19 tests passed. Docker Desktop was unavailable locally; disks were built in the
+  cloud by `aca sandboxgroup disk create --source .`.
+- Disk `efd8368f-c54b-40d6-a48f-fabba63f0590` Ready; sandbox
+  `0b64796f-57b6-40d3-998a-87cb129772ed`,
+  `https://0b64796f-57b6-40d3-998a-87cb129772ed--8080.swedencentral.adcproxy.io`.
+- Real job `9f13748f-8f9a-454c-8d50-781b5fac014f` `completed` (5,201 chars);
+  diagnostics report Gateway running with `max_concurrent_children: 3`.
+- Egress decisions: Storage queue (private endpoint) and `api.githubcopilot.com`
+  allowed, nothing denied.
+- Supervisor test on interim sandbox `6bb89cef-…`: killed `Trip.dll`, it was
+  restarted with a fresh single Gateway and `/healthz` returned 200.
+- `trip.log` contains only lifecycle and job entries (no `/healthz` noise).
+- Rollback: `6bb89cef-f11f-462b-9957-e4e66c6c4ac8` and
+  `3bad566b-e007-43b0-9522-8d2d44a0d128` stopped; disks retained.
+
 ## Debug UI application update (2026-11-04)
 
 User requested deploying the debug-enabled web application to the same group,
