@@ -4,6 +4,9 @@ ASP.NET Core / .NET 10 aplikace přijímá textové zadání výletu přes web.
 Nevyžaduje souborový upload, Node.js ani npm. Web je součástí C# projektu
 v `src/Trip/wwwroot`; původní OpenClaw demo bylo odstraněno.
 
+> Alternativa bez C#: samotný Hermes se skillem `trip-planner` a přístupem
+> přes Open WebUI – viz [`openwebui/README.md`](openwebui/README.md).
+
 ## Co běží v C# a co dělá Hermes
 
 | Součást | Odpovědnost |
