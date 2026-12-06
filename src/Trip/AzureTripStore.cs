@@ -15,10 +15,12 @@ public sealed class AzureTripStore : ITripStore
     private readonly TableClient table;
     private readonly QueueClient queue;
     private readonly BlobContainerClient blobs;
+    private readonly ILogger? logger;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
-    public AzureTripStore(string account, TokenCredential? credential = null)
+    public AzureTripStore(string account, TokenCredential? credential = null, ILogger? logger = null)
     {
+        this.logger = logger;
         if (!System.Text.RegularExpressions.Regex.IsMatch(account, "^[a-z0-9]{3,24}$"))
             throw new ArgumentException("AZURE_STORAGE_ACCOUNT_NAME is invalid.");
         credential ??= new DefaultAzureCredential();
@@ -76,15 +78,20 @@ public sealed class AzureTripStore : ITripStore
 
     public async Task<QueueLease?> ReceiveAsync(CancellationToken token)
     {
-        var messages = await queue.ReceiveMessagesAsync(1, TimeSpan.FromMinutes(5), token);
-        if (messages.Value.Length == 0) return null;
-        var m = messages.Value[0];
-        TripMessage? job;
-        try { job = JsonSerializer.Deserialize<TripMessage>(m.MessageText, Json); }
-        catch (JsonException ex) { throw new InvalidDataException($"Invalid queue message {m.MessageId}.", ex); }
-        if (job is null || !Guid.TryParse(job.Id, out _) || string.IsNullOrWhiteSpace(job.RequestText))
-            throw new InvalidDataException($"Invalid queue message {m.MessageId}.");
-        return new(job, m.MessageId, m.PopReceipt, m.DequeueCount);
+        while (true)
+        {
+            var messages = await queue.ReceiveMessagesAsync(1, TimeSpan.FromMinutes(5), token);
+            if (messages.Value.Length == 0) return null;
+            var m = messages.Value[0];
+            TripMessage? job = null;
+            try { job = JsonSerializer.Deserialize<TripMessage>(m.MessageText, Json); }
+            catch (JsonException) { }
+            if (job is not null && Guid.TryParse(job.Id, out _) && !string.IsNullOrWhiteSpace(job.RequestText))
+                return new(job, m.MessageId, m.PopReceipt, m.DequeueCount);
+            // A poison message would otherwise block the worker forever; it carries no recoverable job.
+            logger?.LogWarning("Deleting invalid queue message {MessageId}.", m.MessageId);
+            await queue.DeleteMessageAsync(m.MessageId, m.PopReceipt, token);
+        }
     }
 
     public async Task<QueueLease> RenewAsync(QueueLease lease, CancellationToken token)
@@ -93,6 +100,9 @@ public sealed class AzureTripStore : ITripStore
             visibilityTimeout: TimeSpan.FromMinutes(5), cancellationToken: token);
         return lease with { PopReceipt = result.Value.PopReceipt };
     }
+
+    public Task DelayAsync(QueueLease lease, TimeSpan delay, CancellationToken token) =>
+        queue.UpdateMessageAsync(lease.MessageId, lease.PopReceipt, visibilityTimeout: delay, cancellationToken: token);
 
     public Task DeleteAsync(QueueLease lease, CancellationToken token) =>
         queue.DeleteMessageAsync(lease.MessageId, lease.PopReceipt, token);

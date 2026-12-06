@@ -9,3 +9,4 @@ infra/*.json
 **/obj/
 **/TestResults/
 .build/
+openwebui/artifacts/

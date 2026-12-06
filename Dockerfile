@@ -5,12 +5,14 @@ ENV DOTNET_ROOT=/usr/share/dotnet \
     ASPNETCORE_URLS=http://0.0.0.0:8080 \
     DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 \
     DOTNET_EnableDiagnostics=0 \
-    DOTNET_CLI_TELEMETRY_OPTOUT=1
+    DOTNET_CLI_TELEMETRY_OPTOUT=1 \
+    TRIP_LOG_DIR=/opt/data/logs
 WORKDIR /app
 COPY --from=dotnet /usr/share/dotnet /usr/share/dotnet
 COPY .build/publish /app
+COPY infra/trip-supervisor.sh /app/trip-supervisor.sh
 
-RUN chown hermes:hermes /opt/data && chmod 700 /opt/data
+RUN chmod 755 /app/trip-supervisor.sh && chown hermes:hermes /opt/data && chmod 700 /opt/data
 USER hermes
 EXPOSE 8080
-ENTRYPOINT ["/usr/share/dotnet/dotnet", "/app/Trip.dll"]
+ENTRYPOINT ["/app/trip-supervisor.sh"]

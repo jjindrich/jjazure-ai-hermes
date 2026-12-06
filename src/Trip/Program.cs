@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -21,9 +22,15 @@ var builder = WebApplication.CreateBuilder(new WebApplicationOptions
 builder.WebHost.UseUrls(Environment.GetEnvironmentVariable("ASPNETCORE_URLS") ?? "http://0.0.0.0:8080");
 builder.WebHost.ConfigureKestrel(o => o.Limits.MaxRequestBodySize = TripService.MaximumBytes);
 builder.Services.Configure<HostOptions>(o => o.ShutdownTimeout = TimeSpan.FromSeconds(30));
+builder.Logging.AddFilter("Microsoft.AspNetCore", LogLevel.Warning);
+if (Environment.GetEnvironmentVariable("TRIP_LOG_DIR") is { Length: > 0 } logDir)
+    builder.Logging.AddProvider(new RotatingFileLoggerProvider(logDir));
 builder.Services.AddSingleton(runtime);
-builder.Services.AddSingleton<ITripStore>(new AzureTripStore(
-    Environment.GetEnvironmentVariable("AZURE_STORAGE_ACCOUNT_NAME") ?? ""));
+builder.Services.AddSingleton<ITripStore>(sp => new AzureTripStore(
+    Environment.GetEnvironmentVariable("AZURE_STORAGE_ACCOUNT_NAME") ?? "",
+    logger: sp.GetRequiredService<ILogger<AzureTripStore>>()));
+builder.Services.AddSingleton<TripSignal>();
+builder.Services.AddSingleton<TripWorkerStatus>();
 builder.Services.AddSingleton<TripService>();
 builder.Services.AddSingleton<ITripRunner>(_ => new HermesRunner(new HttpClient
 {
@@ -67,7 +74,29 @@ app.Use(async (context, next) =>
 });
 app.UseDefaultFiles();
 app.UseStaticFiles();
-app.MapGet("/healthz", () => Results.Ok(new { status = "ok", runtime = "dotnet", version = 2 }));
+app.MapGet("/healthz", (TripWorkerStatus worker) =>
+    runtime.GatewayRunning && worker.Healthy(TimeSpan.FromMinutes(2))
+        ? Results.Ok(new { status = "ok", runtime = "dotnet", version = 2 })
+        : Results.Json(new { status = "unhealthy", runtime = "dotnet", version = 2 }, statusCode: 503));
+app.MapGet("/api/diagnostics", (TripWorkerStatus worker) =>
+{
+    var dataPath = Environment.GetEnvironmentVariable("HERMES_HOME") ?? AppContext.BaseDirectory;
+    long? freeBytes = null;
+    try { freeBytes = new DriveInfo(dataPath).AvailableFreeSpace; } catch (Exception) { }
+    return Results.Ok(new
+    {
+        version = typeof(Program).Assembly
+            .GetCustomAttribute<System.Reflection.AssemblyInformationalVersionAttribute>()?.InformationalVersion,
+        startedAt = runtime.StartedAt,
+        uptimeSeconds = (long)(DateTimeOffset.UtcNow - runtime.StartedAt).TotalSeconds,
+        gateway = new { pid = SafePid(), running = runtime.GatewayRunning, limits = runtime.EffectiveLimits },
+        worker = new { worker.LastPoll, worker.ActiveJob, worker.Completed, worker.Failed, worker.Retried,
+            healthy = worker.Healthy(TimeSpan.FromMinutes(2)), maxAttempts = TripWorker.MaxAttempts },
+        disk = new { path = dataPath, freeBytes }
+    });
+
+    int? SafePid() { try { return runtime.Gateway?.Id; } catch (InvalidOperationException) { return null; } }
+});
 app.MapPost("/api/trips", async (HttpContext context, TripService service) =>
 {
     if (!context.Request.HasJsonContentType())
