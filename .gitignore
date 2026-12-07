@@ -1,11 +1,8 @@
-node_modules/
 config-secret/
 .env
 .env.*
 !.env.example
-hermes/artifacts/
-infra/*.json
-**/bin/
-**/obj/
-**/TestResults/
 .build/
+main.json
+*.tgz
+*.tar.gz
