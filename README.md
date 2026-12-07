@@ -1,252 +1,147 @@
-# Hermes: multi-agentní plánování výletu v C#
+# JJai na Azure Container Apps Sandboxes
 
-ASP.NET Core / .NET 10 aplikace přijímá textové zadání výletu přes web.
-Nevyžaduje souborový upload, Node.js ani npm. Web je součástí C# projektu
-v `src/Trip/wwwroot`; původní OpenClaw demo bylo odstraněno.
+Osobní asistent JJai používá Hermes Webapp 0.23.6, GitHub Copilot a skill
+`trip-planner`.
 
-## Co běží v C# a co dělá Hermes
-
-| Součást | Odpovědnost |
+| Složka | Obsah |
 |---|---|
-| `Program.cs` | HTTP API, statický web, bearer autentizace, validace JSON a bezpečnostní hlavičky |
-| `Runtime.cs` | Načtení konfigurace, interní náhodný Gateway klíč, spuštění a dohled nad Hermes |
-| `TripWorker.cs` | Zpracování fronty, obnova lease, průběh a terminální stav |
-| `AzureTripStore.cs` | Azure Queue, Table a neveřejné Blob výsledky přes managed identity |
-| `HermesRunner.cs` | Adaptace travel-demo promptu, SSE stream, timeouty a detekce chyb |
-| Původní Hermes engine | Modelová smyčka, webové nástroje, paralelní specialisté a syntéza |
+| `hermes/` | Vlastní image a konfigurace Hermesu: `Dockerfile`, `start.sh`, `config.yaml`, `SOUL.md`, `SKILL.md` |
+| `scripts/` | Nasazení: `main.bicep` a `deploy.ps1` |
 
-C# předá celé zadání jednomu Hermes koordinátorovi. Ten jednou paralelně
-deleguje plánování trasy, počasí a rozpočtu třem specialistům a sestaví
-český itinerář. Pravidla vycházejí z `hermes/HERMES.md` a
-`hermes/prompts/travel-demo.txt`; souborové vstupy a výstupy se pro web
-nahrazují HTTP textem a Blob výsledkem. Agent nic nerezervuje.
+`config.yaml`, `SOUL.md` a `SKILL.md` jsou součástí image.
+Hermes je při prvním spuštění převezme svým standardním inicializačním
+mechanismem. `/opt/data` je na systémovém disku: data přežijí uspání, ne
+smazání sandboxu.
 
-Samotný upstream Hermes je napsaný v Pythonu a zůstává v oficiálním image.
-Naše aplikace, supervisor i kontrola image jsou C#; vlastní Python pomocné
-skripty nejsou potřeba. Nejde o přepis Hermes enginu do jiného jazyka.
+## Co nasazuje Bicep
 
-Model `gpt-4.1` se volá přes GitHub Copilot, nikoli Azure OpenAI.
-Konfigurace `hermes/sandbox-config.yaml` omezuje kontext na 64 000 tokenů,
-delegaci na hloubku jedna a tři specialisty. Povoleny jsou web a delegace,
-nikoli shell, filesystem, cron či persistentní paměť jako nástroje agenta.
-Hermes sám ukládá interní historii relací na disk sandboxu.
+`scripts/main.bicep` definuje skupinu `jjsandbox-gr1` ve Sweden Central a specifikaci
+instance: 1 vCPU, 2 GiB RAM, 20 GiB disk, žádný DataDisk, `Memory` auto-sleep
+po 120 s, auto-delete vypnutý a HTTPS port 9120. Instance má štítek
+`name=jjaihermes`; jméno hostitele a UUID přiděluje ACA. Samostatný ARM typ
+`Microsoft.App/sandboxes` není v tomto regionu dostupný.
+Výchozí `createGroup=false` nepřepisuje nastavení existující skupiny. Pro novou
+skupinu použijte `--parameters createGroup=true` při nasazení šablony před
+vytvořením skupinových tajemství.
 
-## Architektura
+`scripts/deploy.ps1` pouze dokončí operace mimo ARM: sestaví čistý image z pěti souborů
+ve složce `hermes/`, aplikuje specifikaci z výstupu Bicepu přes ACA a přidá přesný callback
+do **existující** Entra webové aplikace. Existující callbacky zachová. Skript
+nevytváří další sandbox se stejným štítkem ani nemaže předchozí sandbox.
 
-```mermaid
-flowchart TB
-    Browser["Prohlížeč: formulář, statický klíč, sledování ID"]
-    Copilot["GitHub Copilot API / gpt-4.1"]
-    Web["Veřejné webové zdroje"]
+## Jednorázová příprava tajemství
 
-    subgraph RG["Azure: rg-jjsandbox"]
-        subgraph VNet["vnet-jjsandbox-trip"]
-            subgraph Sandbox["ACA Sandbox: jjsandbox-gr1 / 1 kontejner"]
-                subgraph DotNet["Vlastní aplikace: C# / ASP.NET Core"]
-                    API["Program.cs: web a API / port 8080"]
-                    Worker["TripWorker.cs: fronta a průběh"]
-                    Runner["HermesRunner.cs: HTTP + SSE klient"]
-                    Runtime["Runtime.cs: konfigurace a dohled"]
-                end
-                subgraph Hermes["Upstream Hermes: Python"]
-                    Gateway["Hermes Gateway / loopback 127.0.0.1:8642"]
-                    Coordinator["Program coordinator"]
-                    Route["Route planner"]
-                    Weather["Meteorologist"]
-                    Budget["Budget analyst"]
-                end
-            end
-            PE["Private Endpoints + privátní DNS"]
-        end
-        Queue[("Azure Queue: zadání")]
-        Table[("Azure Table: stav")]
-        Blob[("Private Blob: výsledky")]
-        Config["Konfigurace sandboxu: statický API klíč + model credential"]
-    end
-
-    Browser <-->|"HTTPS / bearer klíč"| API
-    API -->|"enqueue / čtení stavu a výsledku"| PE
-    Worker <-->|"managed identity / SDK"| PE
-    PE --- Queue
-    PE --- Table
-    PE --- Blob
-    Worker --> Runner
-    Config --> Runtime
-    Runtime -.->|"spuštění a kontrola readiness"| Gateway
-    Runner <-->|"OpenAI-compatible HTTP / SSE"| Gateway
-    Gateway --> Coordinator
-    Coordinator -->|"jedna paralelní dávka"| Route
-    Coordinator --> Weather
-    Coordinator --> Budget
-    Route & Weather & Budget -->|"podklady"| Coordinator
-    Hermes <-->|"modelová volání"| Copilot
-    Route & Weather & Budget -->|"webové nástroje"| Web
-```
-
-**Hermes Gateway není C# kód.** Je součástí upstream Python runtime.
-`HermesRunner.cs` je jeho C# HTTP klient a `Runtime.cs` jeho C# spouštěč
-a supervisor. Z prohlížeče se Gateway nevolá a jeho port není veřejný.
-
-## Použití webu a API
-
-Na HTTPS adrese nasazeného sandboxu vlož přístupový klíč a zadání.
-Výsledek se objeví pod formulářem. Prohlížeč si pamatuje jen ID úlohy
-a přidá jej do URL jako `?trip=ID`. Po obnovení stránky znovu vlož klíč
-a klikni **Obnovit sledování**; není nutné znovu odesílat zadání.
-Klíč ani text požadavku se do localStorage neukládají.
-
-Rozbal **Debug: průběh agenta** pro časovou osu skutečných událostí Hermes
-Gateway: převzetí workerem, odeslání zadání, spuštění a dokončení nástrojů
-(včetně delegace), začátek odpovědi a uložení výsledku nebo chybu.
-Aktualizuje se při sledování každé 3 sekundy. Posledních 100 událostí je
-uloženo u úlohy v Table a načte se i po obnovení sledování.
-Starší úlohy bez této instrumentace historii nemají. Gateway nemusí vysílat
-jednotlivé kroky vnořených specialistů; debug neukazuje jejich interní
-uvažování, obsah nástrojů, zadání ani credentials.
-
-### Ukázkový prompt
-
-Do pole zadání můžeš vložit tento prompt použitý při ověřování nasazení:
-
-```text
-Naplánuj jednodenní výlet 7. listopadu 2026 z Prahy do Kutné Hory a zpět
-vlakem pro dva dospělé, odjezd po 8:00, návrat do 20:00, rozpočet 3000 Kč.
-Historické památky, krátká procházka a oběd. Ověř počasí; neověřené údaje
-označ. Nic nerezervuj.
-```
-
-Pro vlastní výlet změň datum, místo, počet osob a rozpočet. Výsledkem je
-český itinerář s dopravou, počasím, odhadem nákladů a popisem spolupráce
-agentů; nejde o rezervaci ani záruku aktuálnosti uvedených údajů.
-
-### API
-
-- `POST /api/trips`: pouze JSON `{"requestText":"..."}`, vrací ID a `statusUrl`.
-- `GET /api/trips/{id}`: stav, průběh a hotový výsledek.
-- `/healthz` a statický formulář jsou veřejné; všechny `/api` cesty vyžadují
-  `Authorization: Bearer <TRIP_API_KEY>`.
-- Limity: 20 000 znaků, 24 KiB JSON, celkový běh 25 minut, neaktivní SSE 2 minuty.
-
-Požadavky se ukládají do Azure Queue se sedmidenní TTL; výsledky do neveřejného
-Blob kontejneru s 30denní retencí. Table obsahuje stav, nikoli zadání či plán.
-Tato retence se nevztahuje na interní Hermes historii.
-Dokončení běhu negarantuje správnost spojů, cen ani otevíracích dob.
-
-## Sestavení a testy
-
-Požadavky: .NET SDK 10, Docker, Azure CLI a preview ACA Sandbox CLI.
+V PowerShellu 7.4+ nastavte kontext pro `az` a `aca`:
 
 ```powershell
-dotnet test Trip.slnx
-.\infra\build-trip-image.ps1
+az login --use-device-code
+$env:ACA_SUBSCRIPTION = '80214fc0-7aff-43b6-bbff-cf81a36cbb10'
+$env:ACA_RESOURCE_GROUP = 'rg-jjsandbox'
+$env:ACA_REGION = 'swedencentral'
+$group = 'jjsandbox-gr1'
 ```
 
-Build provede hostitelský `dotnet publish` do ignorované `.build/publish`
-a Docker zkopíruje přenosné DLL do oficiálního Hermes image s ASP.NET runtime.
-NuGet tedy používá TLS konfiguraci hostitele; ověřování certifikátů se nevypíná.
-Kontrola `dotnet Trip.dll --check-config` ověřuje modelový limit
-a parametry delegace bez přístupu k modelu a bez secrets.
+V sandbox group vytvořte balíček `jjai-egress` s následujícími klíči.
+Hodnoty nepatří do chatu, Gitu, manifestu, argumentů CLI ani do prostředí
+sandboxu. S balíčkem a oprávněními k nasazování sandboxů zacházejte jako
+s přístupem k oběma účtům.
 
-Lokálně nastav `TRIP_API_KEY`, `HERMES_API_KEY`,
-`AZURE_STORAGE_ACCOUNT_NAME` a spusť `dotnet run --project src\Trip`.
-Externí Hermes Gateway musí být dostupná na `127.0.0.1:8642`.
+| Klíč | Obsah | Kam smí proxy přidat hlavičku |
+|---|---|---|
+| `github-oauth` | GitHub **OAuth** token s přístupem ke Copilotu (`gho_` nebo `ghu_`, nikoliv PAT) | HTTPS `GET api.github.com/copilot_internal/v2/token`, `Authorization: token …` |
+| `oidc-basic` | Base64 páru `URLencode(client_id):URLencode(client_secret)` | HTTPS `POST login.microsoftonline.com/<tenant>/oauth2/v2.0/token`, `Authorization: Basic …` |
 
-## Azure nasazení
-
-Cíl: subscription `JJAzDev Internal1`
-(`80214fc0-7aff-43b6-bbff-cf81a36cbb10`), `swedencentral`,
-resource group `rg-jjsandbox`, existující Sandbox Group `jjsandbox-gr1`.
-Jde o ACA Sandbox, nikoli běžnou Azure Container App.
-
-**Ověřené nasazení 4. 11. 2026:**
-[webový formulář](https://3bad566b-e007-43b0-9522-8d2d44a0d128--8080.swedencentral.adcproxy.io).
-[Hotový testovací výsledek](https://3bad566b-e007-43b0-9522-8d2d44a0d128--8080.swedencentral.adcproxy.io/?trip=27a5710f-6213-4eed-832f-f7fb016de20d)
-obnovíš zadáním stejného klíče a kliknutím na **Obnovit sledování**.
-Úloha skončila jako `completed` přibližně za minutu a uložila 4 736 znaků.
-Nová instance používá image `hermes-trip`, `Trip.dll` a `TRIP_API_KEY`.
-Původní uložené výsledky jsou dostupné i přes novou adresu se stejným klíčem.
-Běží pouze jedna Trip instance. Nahrazená instance, šest starých image
-a nepoužívané síťové připojení byly odstraněny.
-
-Aktualizace s debug sekcí běží na výše uvedené nové adrese. Předchozí
-instance `c2a33bf1-fb60-4241-b754-9d74b5ac60c1` zůstává zastavená pro rollback.
-Na nové verzi bylo ověřeno načtení starého výsledku i skutečné debug události
-delegace a chyby. První pokusy skončily timeoutem při HTTP 429 / RateLimitError.
-Opakovaný kompletní test úlohy `80f0d7fb-53bb-4f22-8e71-ca3a913ed5f6`
-4. 11. 2026 v 19:00 CET již prošel: `completed`, 4 238 znaků, přibližně
-11 minut běhu. Uložená debug historie obsahuje spuštění i dokončení delegace,
-začátek odpovědi a potvrzení uložení výsledku.
-
-Dedikovaná VNet `vnet-jjsandbox-trip` je ve stejném resource groupu.
-Má adresní prostor `10.42.0.0/16`, delegovaný ACA subnet `10.42.0.0/23`
-a Private Endpoint subnet `10.42.2.0/27`. Blob, Queue a Table mají vlastní
-private endpoint a privátní DNS. Storage `tripfiv6psfk5vqje` nadále zakazuje
-veřejnou síť, shared keys a anonymní Blob přístup.
-Šablona nevytváří peering ani nemění původní sdílený `jjvnethub`.
+První příkaz níže si hodnotu vyžádá skrytě. Pro druhý použijte **hodnotu**
+client secretu přiřazenou stejné single-tenant Entra aplikaci, nikoliv ID
+secretu. Base64 je stejně citlivá jako původní secret. Nespouštějte s tracingem
+ani se záznamem terminálové relace.
 
 ```powershell
-az deployment group create --resource-group rg-jjsandbox `
-  --template-file infra\trip-private-network.bicep `
-  --parameters infra\trip-private-network.bicepparam
-
-aca sandboxgroup network create --group jjsandbox-gr1 --name jjsandbox-trip `
-  --vnet-subnet-id "/subscriptions/80214fc0-7aff-43b6-bbff-cf81a36cbb10/resourceGroups/rg-jjsandbox/providers/Microsoft.Network/virtualNetworks/vnet-jjsandbox-trip/subnets/aca-sandboxes"
-
-.\infra\build-trip-image.ps1
-aca sandboxgroup disk create --source . --name hermes-trip --group jjsandbox-gr1
-.\infra\deploy-trip-sandbox.ps1 -DiskId "<vrácené disk ID>"
+aca sandboxgroup secret set --group $group --name jjai-egress --key github-oauth
+$clientId = '3558151f-cbd2-4603-a486-8997501bc835'
+$secret = Read-Host 'Hodnota Entra client secretu' -AsSecureString
+try {
+    $value = [Net.NetworkCredential]::new('', $secret).Password
+    $pair = [Uri]::EscapeDataString($clientId) + ':' + [Uri]::EscapeDataString($value)
+    'oidc-basic=' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($pair)) |
+        aca sandboxgroup secret set --group $group --name jjai-egress --from-stdin
+    if ($LASTEXITCODE) { throw 'Zápis OIDC klíče selhal.' }
+} finally {
+    Remove-Variable value,pair -ErrorAction SilentlyContinue
+    $secret.Dispose()
+}
 ```
 
-Deployment helper čte chráněnou lokální konfiguraci
-`config-secret\runtime.json` v kořeni tohoto pracovního stromu s položkami
-`TRIP_API_KEY` a `COPILOT_GITHUB_TOKEN` (oba alespoň 32 znaků).
-Složka `config-secret` je ignorovaná Gitem i Docker build kontextem a má
-omezená přístupová práva. Není součástí commitu ani nasazeného image.
-Obsah nikam nekopíruj do ukázek, logů nebo sdílených konfigurací.
-Klíč pro web je statický a při vytvoření se uloží do konfigurace sandboxu.
-Copilot credential je předán jako `TRIP_COPILOT_TOKEN`; C# ho předá jen
-procesu Hermes jako `COPILOT_GITHUB_TOKEN`. Interní Gateway klíč se generuje
-náhodně při startu a uživatel ho nemusí spravovat.
+Egress má `trafficInspection: Full`. Výchozí `Allow` zachovává přístup na web
+pro plánování výletů; **nepřidává** tajemství na ostatní požadavky. Copilot
+plugin dostává pouze neplatný zástupný řetězec s OAuth prefixem, aby vybral
+výměnu tokenu. Vrácený krátkodobý Copilot token používá Hermes pro inferenci.
+Hermes používá OIDC s PKCE a bez lokálního client secretu; klientskou
+autentizaci přidává proxy při výměně kódu i obnovení tokenu. ID klienta a
+issuer nejsou tajné. Na samotném ACA portu je přístup anonymní; přístup
+k Webapp hlídá Hermes OIDC a přiřazení uživatele v Entra.
 
-Helper používá autentizované datové API: obsah konfigurace zůstává v paměti
-a těle HTTPS požadavku, nikoli v argv, zdrojových souborech nebo image.
-Preview API používá `PUT` kolekce a token scope `https://dynamicsessions.io/.default`.
-Secrets mohou číst správci konfigurace sandboxu; nejde o veřejnou konfiguraci.
-Nikdy je nevypisuj přes debug, nevkládej do URL ani veřejného JavaScriptu
-a neprováděj snapshot nebo commit instance obsahující credentials.
+## Nasazení
 
-C# proces spustí loopback Hermes Gateway (`127.0.0.1:8642`), ověří jeho
-readiness a privátní Storage a teprve poté obsluhuje port 8080.
-Po ověření vystav pouze tento port:
+Cílová Entra aplikace musí mít `signInAudience=AzureADMyOrg`, její service
+principal musí vyžadovat přiřazení a mít přiřazeného pouze povoleného
+uživatele. Potřebujete oprávnění pro ARM deployment, data plane skupiny,
+čtení přiřazení a aktualizaci webových redirect URI v Microsoft Graph.
+Použijte inkrementální deployment, nikoli `Complete`.
 
 ```powershell
-aca sandbox port add --id "<sandbox ID>" --group jjsandbox-gr1 --port 8080 --anonymous
-.\infra\test-trip.ps1 -BaseUrl "https://<vrácený hostname>"
+az deployment group what-if --subscription $env:ACA_SUBSCRIPTION -g $env:ACA_RESOURCE_GROUP --template-file scripts/main.bicep
+az deployment group create --subscription $env:ACA_SUBSCRIPTION -g $env:ACA_RESOURCE_GROUP -n jjaihermes --template-file scripts/main.bicep --mode Incremental -o none
+.\scripts\deploy.ps1
 ```
 
-Smoke test ověří formulář, health, odmítnutí požadavku bez klíče a skutečnou
-úlohu až do uloženého `completed`. Volba `-ExistingJobId` ověří uložený
-výsledek bez opakovaného odeslání zadání. Konkrétní průběh deploymentu
-a poslední důkazy jsou v `.azure/deployment-plan.md`.
+**Při nahrazování živého JJai** použijte místo posledního příkazu
+`.\scripts\deploy.ps1 -RestoreArchive 'C:\backup\jjai-state.tgz'`. Exportujte předem
+konzistentní SQLite zálohy (`sqlite3.Connection.backup`, ne samotný `.db`
+z běžící databáze ve WAL režimu), uživatelské `memories/`, `skills/`, `assets/`
+a případné předvolby. Archiv má mít cesty relativní k `/opt/data`; neexportujte
+`.env`, autentizační cache, zámky, soubory relací prohlížeče ani původní
+konfiguraci. Obnova akceptuje pouze datové položky vyjmenované v `scripts/deploy.ps1`.
+Máte-li další data (např. uživatelské soubory a definice cron úloh), bezpečně
+je zazálohujte zvlášť a před odstraněním starého sandboxu ověřte jejich přenos.
 
-Přejmenování Azure prostředků bylo provedeno vytvořením náhrad, nikoli změnou
-názvu na místě. Nové endpointy se jmenují `trip-storage-blob`,
-`trip-storage-queue` a `trip-storage-table`. Storage účet a data zůstaly zachované.
-Při podobné výměně vždy zkontroluj ARM what-if a po odstranění starých endpointů
-ověř privátní DNS: odstranění staré skupiny může smazat sdílený A záznam.
-Pouhé opětovné nastavení existující DNS zone group zde záznamy neobnovilo;
-chybějící A záznamy byly obnoveny podle skutečných IP nových endpointů.
-Následně byl ověřen i skutečný požadavek aplikace.
+Spuštění gateway čeká na veřejnou URL, kterou skript atomicky zapíše až po
+ověření egress pravidel a registraci callbacku. Při přerušení nejprve ověřte
+stav kandidáta podle `aca sandbox list --group $group -l name=jjaihermes`.
 
-Klíč lze zkopírovat do schránky bez výpisu:
+### Aktualizace existujícího sandboxu
+
+Pro zachování současného sandboxu a jeho dat spusťte po Bicep deploymentu:
 
 ```powershell
-(Get-Content ".\config-secret\runtime.json" -Raw |
-  ConvertFrom-Json).TRIP_API_KEY | Set-Clipboard
+aca sandbox snapshot --group $group --id <UUID> --name jjai-pre-egress
+.\scripts\deploy.ps1 -SandboxId <UUID>
 ```
 
-## Původní lokální Hermes demo
+Režim `-SandboxId` nestaví image a nevytváří sandbox. Aplikuje egress z výstupu
+Bicepu, ověří efektivní pravidla a callback, nahraje `config.yaml`, `SOUL.md`,
+`SKILL.md` a `start.sh` do cest používaných image, odstraní starý JJai init
+a restartuje gateway bez starých tajemství. Image, štítky a prostředí
+existujícího sandboxu nelze přes ACA změnit. Proto si sandbox ponechá původní
+UUID bez štítku `name=jjaihermes`. Původní proměnné s tajemstvími zůstávají
+viditelné v `aca sandbox exec`; po přechodu je zneplatněte. Snapshot obsahuje
+starý stav včetně těchto proměnných. Smažte ho po ověření.
 
-`hermes/run-demo-copilot.ps1` zachovává původní interaktivní scénář se
-vstupem `data/travel-request.txt` a výstupem `hermes/artifacts/weekend-plan.md`.
-Webové nasazení tento vstupní soubor nepoužívá.
+Uspání `Memory` gateway zachová. Starý sandbox nemá vlastní entrypoint, takže
+při studeném restartu je nutné znovu spustit `.\scripts\deploy.ps1 -SandboxId <UUID>`.
+
+## Přepnutí
+
+1. Na **nové** URL ověřte, že `/api/status` vrací `auth_required: true`,
+   `gateway_running: true` a verzi `0.23.6`. Kořen musí přesměrovat na Entra.
+2. Přihlaste se přiřazeným účtem, ověřte své konverzace/paměť a pošlete
+   např. „Naplánuj jednodenní výlet do Stockholmu“. Teprve dokončené přihlášení
+   a odpověď modelu otestují obě výměny přes egress.
+3. Teprve po kontrole dat a nového UI odstraňte starý sandbox podle **starého
+   UUID**. Ve webových redirect URI odeberte pouze jeho starý callback a po
+   přechodu zneplatněte nahrazené přihlašovací údaje. Nepoužívejte k mazání
+   sdílený štítek `app` ani celou skupinu.
+
+Reference: [Bicep pro skupiny sandboxů](https://learn.microsoft.com/azure/container-apps/sandboxes-quickstart-bicep),
+[egress a header transforms](https://sandboxes.azure.com/docs/sandboxes/sandbox/egress),
+[skupinová tajemství](https://sandboxes.azure.com/docs/sandboxes/secrets).

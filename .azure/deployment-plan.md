@@ -1,6 +1,134 @@
-# Hermes C# Trip Deployment
+# JJai deployment
 
-> **Status:** Deployed and verified
+> **Status:** Ready for Validation (Bicep + regional ACA apply)
+
+## JJai: native Hermes Webapp (2026-12-07)
+
+> **Historical deployment:** see below; its policy review was incomplete.
+
+Current change: move the JJai-only deployment to the repository root. Check
+ARM/Bicep coverage, scoped egress authentication for Copilot and Entra, and
+sandbox naming before changing deployment artifacts. Preserve the existing
+sandbox and its local data until a replacement is explicitly approved.
+
+Implementation plan: use Bicep for the sandbox group and the non-secret
+instance specification; use ACA for the image and the regional data-plane
+apply. The standalone ARM sandbox type is not registered in Sweden Central.
+Validation recipe: Azure CLI/Bicep (resource-group scope), followed by
+separate ACA Sandbox data-plane checks. This is not a regular Container App.
+Use `name=jjaihermes` as the sandbox label; ACA allocates the UUID. Inject
+group secret references only at the required HTTPS paths, using `Full`
+inspection and Entra's advertised `client_secret_basic`. Keep app assignment,
+OIDC/PKCE, resources, local disk, and the 120-second Memory lifecycle.
+Root the image, config, skill, template and runbook; remove only identified
+legacy Trip files and superseded deployment code. Compile and check locally;
+do not remove or overwrite the live sandbox, its callbacks, or its data
+before a verified migration. User approved the root-only cleanup, OAuth
+exchange variant and deletion of the old sandbox after replacement.
+
+Current migration preflight (2026-12-07; not deployed):
+All validation checks pass:
+- [ ] 1. Core Validation (CLI, authentication, build, validate, what-if);
+  target `scripts/main.bicep` at resource-group scope. Layout: Hermes image and
+  configuration in `hermes/`, Bicep and `deploy.ps1` in `scripts/`.
+- [ ] 2. Linting (optional).
+- [ ] 3. Azure Policy Validation. **Unresolved:** user explicitly instructed
+  not to inspect inherited policy; do not claim this check passed.
+- [x] Node runtime applicability: no Node.js runtime in this Docker image;
+  Hermes uses Python. Local image `jjaihermes:local-check` built and started;
+  `/api/status` reported `0.23.6`,
+  `auth_required: true`, `gateway_running: true`; JJai and `trip-planner` seeded.
+- [x] Entra app is single-tenant, assignment required, with only the intended
+  enabled user assigned. Recheck at deployment.
+- [x] Both `jjai-egress` keys provisioned and confirmed by metadata only;
+  the Copilot token exchange succeeded. The new 90-day Entra credential
+  expires 2027-03-07T21:58:23Z. Previous Entra credentials were preserved.
+- [x] Effective egress policy verification: applied in place to the existing
+  sandbox (see Validation Proof); no new candidate built.
+- [ ] Back up the current state consistently just before cutover. The only
+  sandbox listed was `f98e34d1-89fd-410b-9ede-1fc8ed7fd6d6` (`Stopped`);
+  no candidate, changes to callbacks, or deletion of user data.
+- [ ] Live sign-in, model response and data verification before cutover.
+
+### Historical deployment and resize (not the current migration)
+
+Target confirmed: JJAzDev Internal1, `rg-jjsandbox`, `jjsandbox-gr1`,
+`swedencentral`. Deploy a separate ACA Sandbox with the official Hermes 0.23.6
+Webapp, a JJai SOUL and a trip-planning skill. Build the image in ACA because
+the local Docker daemon is unavailable. Use a group DataDisk for Hermes home
+so memory, skills and sessions survive sandbox replacement.
+
+Expose only the Webapp over HTTPS, using a new single-tenant Microsoft Entra
+OIDC application with assignment required and access restricted to the
+confirmed user. Validate the assignment and unauthenticated denial before
+exposure. The model credential must be provided securely at runtime, never
+stored in the image or printed. Write a repeatable deployment script including
+the skill and persistent storage.
+
+Keep the running Open WebUI and Trip sandboxes untouched during deployment.
+Verify the actual Webapp loads and a signed-in chat works; only then consider
+removing the superseded Open WebUI, after checking data preservation and
+confirming its exact deletion scope. Never delete existing storage data.
+
+Preflight: the signed-in user has the Global Administrator directory role;
+the release image and prebuilt Webapp are published. The SandboxCores quota
+endpoint reports limit 300 and usage 3, but marks the quota not applicable;
+this is not proof of available capacity. Docker was started for local image
+validation; browser login must still be checked in the target sandbox.
+
+JJai validation:
+- [ ] Azure CLI and applicable deployment validation. The existing network
+  Bicep validates, but its what-if reports 17 modifications and 19 deletions;
+  it is not part of this deployment and will not be applied.
+- [x] Local container build and local `/api/status`: version 0.23.6,
+  gateway running, OIDC authentication required.
+- [ ] Azure Policy validation for the new data-plane resources. Inherited
+  `MCAPSGovDenyPolicies` includes a parameterized resource-type deny policy;
+  reading the management-group assignment parameters returned
+  `AuthorizationFailed`, including after the user reported granting access.
+  A role assignment query for the signed-in user at that scope returned an
+  empty list, so its applicability cannot be verified.
+- [ ] Review role and single-user Entra assignment checks.
+- [ ] Validate an authenticated browser session and live chat after deployment.
+
+Deployment continued at the user's explicit direction without further policy
+validation. The exact incomplete sandbox `1d45a0ae-2cd3-4851-9bff-461bf5402eae`
+was deleted; the separate Open WebUI and Trip sandboxes were not changed.
+Ready image `35297f88-0a56-4186-9202-1c87f253da6c` was reused, along with
+the existing `jjai-home` 10 GiB DataDisk. New sandbox
+`0e6aae17-141f-4acb-a9fc-8310521dcc1e` is Running with a 30 GiB base disk and
+the volume mounted at `/opt/data`. ACA reports the volume's 30-day auto-delete
+policy still enabled; long-term retention is not yet established.
+
+Webapp: `https://0e6aae17-141f-4acb-a9fc-8310521dcc1e--9120.swedencentral.adcproxy.io`.
+Entra application and service-principal assignment checks passed in the
+deployment script (assignment required; only the approved user assigned).
+The ACA CLI rejected email-restricted ingress because its request omitted the
+required Entra tenant ID. The port is therefore anonymous at the ACA layer;
+Hermes application OIDC is enabled and provides the sign-in gate. Live checks:
+the root redirects to `/auth/login`, which redirects to Microsoft Entra;
+`/api/status` reports `auth_required: true`; Hermes Gateway is running and
+`trip-planner` is installed. A bounded CLI smoke query using that skill
+returned an itinerary signed `JJai`. Actual browser sign-in and chat remain
+unverified. Do not remove the existing Open WebUI until that check and its
+data-preservation review are complete.
+
+Resize (2026-12-07, user-approved): DataDisk dropped. Measured usage was
+3.3 GB root disk, 20 MB data, ~0.75 GB RAM. New sandbox
+`f98e34d1-89fd-410b-9ede-1fc8ed7fd6d6` runs with 1000m CPU, 2048Mi RAM and
+20480Mi disk; Hermes home stays in `/opt/data` on the sandbox disk (survives
+stop/resume, lost on sandbox deletion). SQLite databases and skills were
+exported from the old sandbox and restored by `deploy.ps1 -RestoreArchive`;
+the script ran end-to-end without manual steps. Verified: Gateway running,
+`trip-planner` enabled, `/api/status` `auth_required: true`, root redirects to
+Entra, CLI smoke reply as JJai. Old sandbox `0e6aae17-...` and volume
+`jjai-home` were deleted. Afterwards the Open WebUI and Trip sandboxes were
+found absent (404); they were not deleted in this step.
+Webapp: `https://f98e34d1-89fd-410b-9ede-1fc8ed7fd6d6--9120.swedencentral.adcproxy.io`.
+
+Azure Policy validation remains incomplete by user direction. Do not mark the
+deployment `Validated`; this records the actual deployment and smoke-test
+evidence, not a completed Azure validation workflow.
 
 ## Debug UI application update (2026-11-04)
 
@@ -253,6 +381,60 @@ Final listing: only final trip sandbox Running; unrelated coding sandbox
 Storage results are preserved; deleted sandbox-local histories are not.
 
 ## 7. Validation Proof
+
+### Current JJai migration (2026-12-07 23:08 +01:00)
+
+**Status: not Validated.** Bicep/resource-group preflight passed, but the
+requested Azure Policy validation was intentionally not performed per the
+user's instruction. No Azure resource deployment or sandbox replacement has
+been run.
+
+- `az bicep lint --file main.bicep --no-restore`: exit 0; BCP081 warns that
+  local Bicep type metadata is unavailable for the preview sandbox-group API.
+- `validate-deployment.ps1 -Scope group -ResourceGroup rg-jjsandbox
+  -Template main.bicep -Subscription 80214fc0-7aff-43b6-bbff-cf81a36cbb10`:
+  `OVERALL: PASS`; CLI/auth/build/ARM validate/what-if all passed. What-if
+  reported Create 0, Modify 0, Delete 0. The earlier detailed what-if found
+  only `Ignore` for the existing group.
+- `docker build --quiet -t jjaihermes:azure-validation .`: passed, image
+  `sha256:0a2227570bd0966598367a40174d7762fb7dbe8d3c2a30e3b6e1d807de1624a2`.
+- Bicep contains no RBAC role assignments. The existing Entra single-user
+  assignment had previously been verified; deployment script will recheck it.
+- Metadata-only checks confirm both `github-oauth` and `oidc-basic` in
+  `jjai-egress`. The GitHub OAuth credential successfully exchanged for a
+  Copilot token; secret values were not printed.
+- No Node.js runtime exists in the Hermes Docker app; Hermes runs on Python.
+- ACA regional candidate build/apply, inherited policy review, consistent
+  backup, authenticated UI sign-in and live model chat remain incomplete.
+
+### In-place deployment evidence (user override, plan still not Validated)
+
+Per user instructions, ignore policy validation and deploy to the existing
+sandbox. The status was intentionally not changed.
+
+- `az deployment group create -n jjaihermes --template-file main.bicep
+  --mode Incremental`: Succeeded, 0 changed resources; outputs `region`,
+  `sandbox`, `sandboxGroup`.
+- Snapshot `jjai-pre-egress` (`5122f94e-ef49-42a2-b1e7-464eb7c9f758`) before
+  the change; deleted after verification by user approval.
+- `deploy.ps1 -SandboxId f98e34d1-89fd-410b-9ede-1fc8ed7fd6d6`: exit 0.
+  Effective egress `default=Allow`, `inspection=Full`, rules
+  `copilot-token-exchange` -> `jjai-egress/github-oauth` and
+  `entra-token-exchange` -> `jjai-egress/oidc-basic`.
+- The gateway process environment contains only the OIDC issuer/client ID and
+  the Copilot placeholder; no legacy secret variables.
+- In the sandbox: the Copilot exchange returned HTTP 200 using the placeholder;
+  an Entra `client_credentials` request returned a Bearer token through
+  injected Basic auth; `hermes chat` answered as JJai with `trip-planner`.
+- Public `/api/status`: `0.23.6`, `auth_required: true`,
+  `gateway_running: true`; `/` redirects to Entra authorize with
+  `code_challenge_method=S256` and `<url>/auth/callback`.
+- Limits: ACA cannot change existing image, labels or environment. An old
+  GitHub OAuth token remains in the environment and should be revoked.
+- Cleanup (user-approved): snapshot `jjai-pre-egress` deleted; legacy Entra
+  credential `92bb1fbf-fb6d-4357-a782-41179edad7e3` removed. Egress Entra
+  `client_credentials` still returns Bearer; `/api/status` overall `ok`.
+- Pending: interactive browser sign-in by the assigned user.
 
 All validation checks pass:
 - [x] Official azure-validate workflow completed through UpdateStatus.

@@ -1,0 +1,26 @@
+model:
+  provider: copilot
+  default: gpt-4.1
+  context_length: 64000
+  default_headers:
+    Copilot-Integration-Id: copilot-developer
+agent:
+  max_turns: 20
+  disabled_toolsets: [terminal, file]
+delegation:
+  max_concurrent_children: 3
+  max_spawn_depth: 1
+  max_iterations: 8
+  inherit_mcp_toolsets: false
+memory:
+  memory_enabled: true
+  user_profile_enabled: true
+webapp:
+  enabled: true
+  host: 0.0.0.0
+  port: 9120
+plugins:
+  enabled: [github-copilot]
+  auto_update_check_hours: 0
+updates:
+  check: false
