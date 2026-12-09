@@ -2,6 +2,25 @@
 
 > **Status:** Ready for Validation (Bicep + regional ACA apply)
 
+## Wake on URL: port `activationMode: OnDemand` (2026-12-09)
+
+- A stopped sandbox used to return `403 {"error":"Sandbox is not running"}`.
+- The port field `activationMode` accepts `Manual` and `OnDemand`. `OnDemand` is
+  the portal option "Auto-start stopped sandbox on incoming traffic"; it is not in
+  the `aca` preview.5 CLI.
+- `scripts/main.bicep` now sets `activationMode: 'OnDemand'` on port 9120.
+  `aca sandbox validate` accepts it.
+- On the existing sandbox, `PUT .../sandboxes/<id>/ports` returned 200 with
+  `"activationMode":"OnDemand"`. The sandbox has to be Running (otherwise 409)
+  and the port item has to include `url` (otherwise 400).
+- **Verified:** after the Memory auto-suspend, a request to `/api/status` returned
+  the Hermes JSON (`"gateway_running":true`) in about 1 s, and the state went from
+  `Stopped` to `Running`.
+- **Removed:** the waker Container App (`jjai-waker`, `cae-jjai-waker`, the role
+  assignment, and `scripts/waker.*`). A first attempt in swedencentral hit
+  `ManagedEnvironmentCapacityHeavyUsageError`; the app was then deployed in
+  germanywestcentral and became redundant.
+
 ## JJai: native Hermes Webapp (2026-12-07)
 
 > **Historical deployment:** see below; its policy review was incomplete.

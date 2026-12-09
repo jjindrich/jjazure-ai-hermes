@@ -47,7 +47,8 @@ output sandbox object = {
     autoDeletePolicy: { enabled: false }
   }
   ports: [
-    { port: 9120, auth: { anonymous: true } }
+    // OnDemand = portal "Auto-start stopped sandbox on incoming traffic" (wake on URL).
+    { port: 9120, activationMode: 'OnDemand', auth: { anonymous: true } }
   ]
   environment: {
     // The pinned plugin selects its OAuth exchange branch by prefix. This is not a credential.

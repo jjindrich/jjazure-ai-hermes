@@ -17,7 +17,9 @@ smazání sandboxu.
 
 `scripts/main.bicep` definuje skupinu `jjsandbox-gr1` ve Sweden Central a specifikaci
 instance: 1 vCPU, 2 GiB RAM, 20 GiB disk, žádný DataDisk, `Memory` auto-sleep
-po 120 s, auto-delete vypnutý a HTTPS port 9120. Instance má štítek
+po 120 s, auto-delete vypnutý a HTTPS port 9120 s `activationMode: OnDemand`.
+To je v portálu volba „Auto-start stopped sandbox on incoming traffic“: požadavek
+na URL uspaný sandbox automaticky probudí. Instance má štítek
 `name=jjaihermes`; jméno hostitele a UUID přiděluje ACA. Samostatný ARM typ
 `Microsoft.App/sandboxes` není v tomto regionu dostupný.
 Výchozí `createGroup=false` nepřepisuje nastavení existující skupiny. Pro novou
@@ -129,6 +131,18 @@ starý stav včetně těchto proměnných. Smažte ho po ověření.
 
 Uspání `Memory` gateway zachová. Starý sandbox nemá vlastní entrypoint, takže
 při studeném restartu je nutné znovu spustit `.\scripts\deploy.ps1 -SandboxId <UUID>`.
+
+Režim `-SandboxId` porty nemění. CLI `aca` (preview.5) neumí nastavit
+`activationMode`, proto ho u existujícího sandboxu nastavte v portálu (port →
+„Auto-start stopped sandbox on incoming traffic“) nebo přes REST. Sandbox musí
+být `Running`, jinak REST vrátí 409, a položka portu musí obsahovat `url`:
+
+```powershell
+$base = "https://management.swedencentral.azuredevcompute.io/subscriptions/<sub>/resourceGroups/rg-jjsandbox/sandboxGroups/jjsandbox-gr1/sandboxes/<UUID>"
+$tok = az account get-access-token --resource https://dynamicsessions.io --query accessToken -o tsv
+$body = '{"ports":[{"port":9120,"protocol":"Http","activationMode":"OnDemand","auth":{"anonymous":true},"url":"https://<UUID>--9120.swedencentral.adcproxy.io"}]}'
+Invoke-RestMethod "$base/ports?api-version=2026-02-01-preview" -Method Put -Headers @{Authorization="Bearer $tok"} -ContentType application/json -Body $body
+```
 
 ## Přepnutí
 
