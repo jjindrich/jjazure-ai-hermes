@@ -8,6 +8,8 @@ COPY config.yaml /opt/hermes/cli-config.yaml.example
 COPY SOUL.md /opt/hermes/docker/SOUL.md
 COPY SKILL.md /opt/hermes/skills/travel/trip-planner/SKILL.md
 COPY start.sh /opt/jjai/start.sh
-RUN sed -i 's/\r$//' /opt/jjai/start.sh && chmod 755 /opt/jjai/start.sh
+COPY plugins/jjai-workspace/plugin.yaml plugins/jjai-workspace/__init__.py /opt/jjai/plugins/jjai-workspace/
+RUN sed -i 's/\r$//' /opt/jjai/start.sh /opt/jjai/plugins/jjai-workspace/* && chmod 755 /opt/jjai/start.sh && \
+    chmod -R a+rX /opt/jjai/plugins
 EXPOSE 9120
 ENTRYPOINT ["/opt/jjai/start.sh"]

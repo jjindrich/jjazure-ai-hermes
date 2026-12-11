@@ -1,0 +1,10 @@
+name: jjai-workspace
+version: 1.0.0
+description: >
+  JJai working files: creates signed PDF documents in the Hermes workspace and sends
+  workspace PDFs to approved OneDrive folders through the jjai_pdf MCP connector.
+author: JJai
+provides_tools:
+  - workspace_create_pdf
+  - workspace_list_files
+  - send_file_to_onedrive

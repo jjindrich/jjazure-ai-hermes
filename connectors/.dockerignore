@@ -1,0 +1,4 @@
+*
+!*.cs
+!JJai.PdfUpload.csproj
+!Dockerfile

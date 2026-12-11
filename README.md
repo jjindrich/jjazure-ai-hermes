@@ -5,12 +5,16 @@ Osobní asistent JJai používá Hermes Webapp 0.23.6, GitHub Copilot a skill
 
 | Složka | Obsah |
 |---|---|
-| `hermes/` | Vlastní image a konfigurace Hermesu: `Dockerfile`, `start.sh`, `config.yaml`, `SOUL.md`, `SKILL.md` |
-| `scripts/` | Nasazení: `main.bicep` a `deploy.ps1` |
+| `hermes/` | Vlastní image a konfigurace Hermesu: `Dockerfile`, `start.sh`, `config.yaml`, `SOUL.md`, `SKILL.md`, plugin `plugins/jjai-workspace/` |
+| `scripts/` | Nasazení: `main.bicep`, `deploy.ps1`, PDF backend `pdf-upload.bicep`, `deploy-pdf-upload.ps1` a lokální test |
+| `connectors/` | PDF backend (REST + MCP) a konfigurace povolených složek |
 
 `config.yaml`, `SOUL.md` a `SKILL.md` jsou součástí image.
 Hermes je při prvním spuštění převezme svým standardním inicializačním
-mechanismem. `/opt/data` je na systémovém disku: data přežijí uspání, ne
+mechanismem. Nastavení, na kterých JJai závisí (MCP konektory, vypnuté
+toolsety `terminal`/`file`/`connections`, `terminal.cwd`, plugin
+`jjai-workspace` a jeho přístup k `jjai_pdf`), `start.sh` doplní do živého
+`/opt/data/config.yaml` při každém startu. `/opt/data` je na systémovém disku: data přežijí uspání, ne
 smazání sandboxu.
 
 ## Co nasazuje Bicep
@@ -22,12 +26,18 @@ To je v portálu volba „Auto-start stopped sandbox on incoming traffic“: po�
 na URL uspaný sandbox automaticky probudí. Instance má štítek
 `name=jjaihermes`; jméno hostitele a UUID přiděluje ACA. Samostatný ARM typ
 `Microsoft.App/sandboxes` není v tomto regionu dostupný.
+Specifikace také připojuje MCP konektory z parametru `mcpServerConfigs`
+(`gatewayConnections`, výchozí `jjai-pdf` z Connector Namespace
+`jjsandbox-gr1-connectors-map-egg`). Sandbox si konektory volí jen při vytvoření.
 Výchozí `createGroup=false` nepřepisuje nastavení existující skupiny. Pro novou
 skupinu použijte `--parameters createGroup=true` při nasazení šablony před
 vytvořením skupinových tajemství.
 
-`scripts/deploy.ps1` pouze dokončí operace mimo ARM: sestaví čistý image z pěti souborů
-ve složce `hermes/`, aplikuje specifikaci z výstupu Bicepu přes ACA a přidá přesný callback
+`scripts/deploy.ps1` pouze dokončí operace mimo ARM: připojí MCP konektory ke
+skupině (`aca sandboxgroup connector add --authorization system`, pokud ještě
+připojené nejsou), sestaví čistý image z pěti souborů
+ve složce `hermes/`, aplikuje specifikaci z výstupu Bicepu přes ACA, ze sandboxu
+ověří, že každý konektor odpovídá, a přidá přesný callback
 do **existující** Entra webové aplikace. Existující callbacky zachová. Skript
 nevytváří další sandbox se stejným štítkem ani nemaže předchozí sandbox.
 
@@ -52,6 +62,9 @@ s přístupem k oběma účtům.
 |---|---|---|
 | `github-oauth` | GitHub **OAuth** token s přístupem ke Copilotu (`gho_` nebo `ghu_`, nikoliv PAT) | HTTPS `GET api.github.com/copilot_internal/v2/token`, `Authorization: token …` |
 | `oidc-basic` | Base64 páru `URLencode(client_id):URLencode(client_secret)` | HTTPS `POST login.microsoftonline.com/<tenant>/oauth2/v2.0/token`, `Authorization: Basic …` |
+
+Klíč PDF backendu v tomto balíčku není: drží ho connection MCP konektoru
+(viz [Ukládání PDF](#ukládání-pdf-do-osobního-onedrive)).
 
 První příkaz níže si hodnotu vyžádá skrytě. Pro druhý použijte **hodnotu**
 client secretu přiřazenou stejné single-tenant Entra aplikaci, nikoliv ID
@@ -98,12 +111,16 @@ az deployment group create --subscription $env:ACA_SUBSCRIPTION -g $env:ACA_RESO
 ```
 
 **Při nahrazování živého JJai** použijte místo posledního příkazu
-`.\scripts\deploy.ps1 -RestoreArchive 'C:\backup\jjai-state.tgz'`. Exportujte předem
-konzistentní SQLite zálohy (`sqlite3.Connection.backup`, ne samotný `.db`
-z běžící databáze ve WAL režimu), uživatelské `memories/`, `skills/`, `assets/`
-a případné předvolby. Archiv má mít cesty relativní k `/opt/data`; neexportujte
-`.env`, autentizační cache, zámky, soubory relací prohlížeče ani původní
-konfiguraci. Obnova akceptuje pouze datové položky vyjmenované v `scripts/deploy.ps1`.
+`.\scripts\deploy.ps1 -MigrateFrom <staré UUID>`. Skript ve starém sandboxu
+vytvoří konzistentní kopie SQLite databází (`sqlite3.Connection.backup`),
+přibalí `memories/`, `skills/`, `assets/`, `ui-preferences.json` a
+`channel_directory.json`, přenese archiv přes kontrolní součet SHA-256 do nového
+sandboxu a lokální kopii smaže. `.env`, autentizační cache, zámky, relace
+prohlížeče ani původní konfigurace se nepřenáší, po přechodu se tedy znovu
+přihlaste. Starý sandbox skript nemaže.
+Alternativně předejte vlastní archiv `-RestoreArchive 'C:\backup\jjai-state.tgz'`
+s cestami relativními k `/opt/data`; obnova akceptuje pouze datové položky
+vyjmenované v `scripts/deploy.ps1`.
 Máte-li další data (např. uživatelské soubory a definice cron úloh), bezpečně
 je zazálohujte zvlášť a před odstraněním starého sandboxu ověřte jejich přenos.
 
@@ -120,9 +137,11 @@ aca sandbox snapshot --group $group --id <UUID> --name jjai-pre-egress
 .\scripts\deploy.ps1 -SandboxId <UUID>
 ```
 
-Režim `-SandboxId` nestaví image a nevytváří sandbox. Aplikuje egress z výstupu
+Režim `-SandboxId` nestaví image a nevytváří sandbox. Sandbox musí mít stejné
+MCP konektory jako Bicep (konektory nelze po vytvoření změnit); jinak skript
+skončí dřív, než cokoli změní, a doporučí `-MigrateFrom`. Aplikuje egress z výstupu
 Bicepu, ověří efektivní pravidla a callback, nahraje `config.yaml`, `SOUL.md`,
-`SKILL.md` a `start.sh` do cest používaných image, odstraní starý JJai init
+`SKILL.md`, `start.sh` a plugin `jjai-workspace` do cest používaných image, odstraní starý JJai init
 a restartuje gateway bez starých tajemství. Image, štítky a prostředí
 existujícího sandboxu nelze přes ACA změnit. Proto si sandbox ponechá původní
 UUID bez štítku `name=jjaihermes`. Původní proměnné s tajemstvími zůstávají
@@ -159,3 +178,139 @@ Invoke-RestMethod "$base/ports?api-version=2026-02-01-preview" -Method Put -Head
 Reference: [Bicep pro skupiny sandboxů](https://learn.microsoft.com/azure/container-apps/sandboxes-quickstart-bicep),
 [egress a header transforms](https://sandboxes.azure.com/docs/sandboxes/sandbox/egress),
 [skupinová tajemství](https://sandboxes.azure.com/docs/sandboxes/secrets).
+
+## Ukládání PDF do osobního OneDrive
+
+Volitelný **JJai PDF upload** je ASP.NET Core služba na **Azure Container Apps
+Consumption**. Běží odděleně od Hermes sandboxu a bez požadavků se škáluje na
+nulu. Je nasazená v Germany West Central na
+`https://jjai-pdf-upload.blackhill-c2fba916.germanywestcentral.azurecontainerapps.io`.
+Nabízí REST `POST /api/upload-pdf` a MCP endpoint `/mcp` (stateless HTTP) s nástroji
+`upload_pdf` a `list_pdf_folders`. Oba vyžadují hlavičku `X-JJai-Upload-Key`.
+`connectors/folders.json` je seznam povolených cílů; první je
+`elektrina` → `/Test/Elektrina`. JJai posílá jen alias, název nového
+souboru a jeho obsah v base64 (PDF do 4 MiB). Ukládání odmítne neznámý alias, cestu v
+názvu i jméno existujícího souboru (`409 file_already_exists`). Uložený soubor
+dostane popis `Uložil asistent JJai. — JJai`. Čtení, přepisování a mazání nejsou
+součástí rozhraní. Na Outlook ani Excel tato integrace nesahá.
+
+Backend používá delegované `Files.ReadWrite` s osobním účtem, protože cíl je
+mimo `Apps/JJai`. Microsoft omezení na tyto složky nevynucuje: při nastavení
+se seznam cest přeloží na pevná ID složek a omezení vynucuje backend.
+Graph refresh token drží oddělený Key Vault, nikdy sandbox.
+
+JJai se k backendu připojuje přes **MCP konektor** v Connector Namespace
+`jjsandbox-gr1-connectors-map-egg`, který je přiřazený ke skupině i
+k sandboxu (portál: ACA Sandboxes → `jjsandbox-gr1` → Connectors):
+
+| Prostředek | Název | Účel |
+|---|---|---|
+| Custom connector (typ „Connect an existing MCP endpoint“, `GatewayMcpServer`) | `McpSource-fly-hex` (zobrazovaný název `jjai-pdf`) | Předává MCP na `https://<backend>/mcp`; API klíč posílá v hlavičce `X-JJai-Upload-Key` |
+| Connection | `Jjai-pdf-tab-fur` | Drží API klíč (`parameterValueSet` `apiKeyAuth`) |
+| MCP server config | `jjai-pdf` | MCP endpoint gatewaye `https://app-19.swedencentral.logic.azure.com/api/connectorGateways/…/mcpServerConfigs/jjai-pdf/mcp` |
+
+Tyto tři prostředky se vytvářejí jednorázově v portálu (connectors.azure.com:
+Custom connector → Connect an existing MCP endpoint, API key s názvem hlavičky
+`X-JJai-Upload-Key`, connection s aktuálním klíčem, MCP server). ARM vytvoření
+custom konektoru tohoto typu ani CLI `az connector-namespace` zatím nepodporují.
+`scripts/deploy.ps1` konektor připojí ke skupině se systémovou identitou skupiny;
+`aca` zároveň vytvoří přístupovou politiku této identity na connection.
+Sandbox ho dostane při vytvoření (`gatewayConnections`). ACA pak zapíše jeho
+URL do `/root/.copilot/mcp-config.json` a egress proxy k požadavkům na
+gateway přidá token identity skupiny. `hermes/start.sh` při každém startu
+převezme z tohoto souboru všechny HTTP konektory (kromě vlastního `adc` serveru
+proxy) do `mcp_servers` v `/opt/data/config.yaml` (`jjai-pdf` → `jjai_pdf`)
+a odebere konektory, které sandbox už nemá. Sandbox ani Hermes klíč nevidí.
+
+Poznámky ke Graph API pro osobní OneDrive: backend nahrává jednoduchým
+`PUT …/items/{složka}:/{název}:/content?@microsoft.graph.conflictBehavior=fail`
+(do 250 MB). Upload session se nepoužívá: tělo s `name` vrací `400 invalidRequest`
+a `PUT` na upload URL `my.microsoftpersonalcontent.com` vrací `401`.
+
+1. Vytvoř samostatnou registraci Entra aplikace s podporou osobních Microsoft
+   účtů a povol **public client flows** pro device code. Nasaď
+   `scripts/pdf-upload.bicep` s parametrem `oneDriveClientId` a bez `imageTag`.
+   Tím se připraví privátní ACR, Key Vault, spravovaná identita a vyhrazená
+   podsíť ACA, zatím bez Container App. Key Vault ve výchozím stavu povolí
+   jen tuto podsíť přes service endpoint. Operátor pro nastavení potřebuje
+   oprávnění `Microsoft.KeyVault/vaults/secrets/write` na trezoru v Azure
+   Resource Manageru, nikoli přístup k jeho datovému endpointu.
+2. V `connectors` spusť s .NET SDK 10 nebo novějším `dotnet build`
+   a potom `dotnet .\bin\Debug\net10.0\JJai.PdfUpload.dll setup <client-id> <vault-ARM-id>`.
+   Přihlas se osobním účtem, ve kterém složky existují. Příkaz uloží refresh
+   token do Key Vaultu a vypíše mapu aliasů na ID pro parametr `approvedFolders`.
+   Při změně seznamu znovu spusť nastavení a aktualizuj parametr.
+3. Lokální test před nasazením (skutečný zápis do OneDrivu, refresh token jen
+   v paměti procesu, náhodný klíč se nevypisuje):
+
+   ```powershell
+   .\scripts\test-pdf-upload-local.ps1 -OneDriveClientId <client-id>
+   ```
+
+   Skript spustí `local` režim na `http://127.0.0.1:5080`, vyžádá device-code
+   přihlášení a ověří 8 kontrol: REST 401, 400 `unknown_folder`, 201 uložení
+   testovacího PDF s podpisem, 409 při opakování, a MCP 401, `initialize` +
+   `tools/list`, `list_pdf_folders` a odmítnutí neschválené složky.
+4. Nasazení backendu a rotace klíče:
+
+   ```powershell
+   .\scripts\deploy-pdf-upload.ps1 -RotateKey
+   ```
+
+   Skript ověří, že MCP konektor míří na tento backend, vygeneruje nový
+   32bajtový klíč, uloží ho jako novou verzi `pdf-upload-api-key` přes ARM,
+   sestaví image v ACR, nasadí Bicep s připnutou verzí a ověří `/healthz`, 401 bez
+   klíče a MCP `tools/list` + `unknown_folder` bez zápisu. Potom klíč přes ARM
+   zapíše do connection konektoru a stejné MCP kontroly zopakuje přes gateway
+   (identitou operátora, která potřebuje přístupovou politiku na connection –
+   portál ji vytvoří autorovi konektoru). Mezi nasazením backendu a zápisem do
+   connection selhávají nahrávání z JJai se starým klíčem.
+   Bez `-RotateKey` zachová aktuálně připnutou verzi. Starou verzi klíče
+   zakaž v Key Vaultu (vyžaduje dočasný datový přístup, po použití ho odeber).
+   Spravovaný load balancer a veřejné IP prostředí jsou účtovány i po
+   škálování aplikace na nulu.
+5. Nový sandbox s konektorem (konektory nelze přidat existujícímu sandboxu):
+
+   ```powershell
+   az deployment group create -g rg-jjsandbox -n jjaihermes --template-file scripts/main.bicep --mode Incremental -o none
+   .\scripts\deploy.ps1 -MigrateFrom <UUID starého sandboxu>
+   ```
+
+## Pracovní soubory JJai
+
+JJai si dokumenty připravuje jako pracovní soubory v trvalém workspace
+`/opt/data/workspace` a odtud je posílá na OneDrive. Zajišťuje to uživatelský
+plugin Hermesu `hermes/plugins/jjai-workspace` (image ho má v
+`/opt/jjai/plugins`, `start.sh` ho při každém startu nainstaluje do
+`/opt/data/plugins` a povolí):
+
+| Nástroj | Co dělá |
+|---|---|
+| `workspace_create_pdf` | Z jednoduchého Markdownu (nadpisy, odstavce, odrážky, číslované body, tabulky, tučné/kurzíva, odkazy) vytvoří A4 PDF s fonty DejaVu (česká diakritika), patičkou „Vytvořil asistent JJai · datum“, číslem strany, podpisem „— JJai“ a autorem `JJai` v metadatech. Existující soubor bez `overwrite` nepřepíše. |
+| `workspace_list_files` | Vypíše soubory ve workspace (cesta, velikost, čas změny). |
+| `send_file_to_onedrive` | Načte PDF z workspace (cesta musí zůstat uvnitř workspace, symlinky ven se odmítnou, jen `%PDF-`, max. 4 MiB), normalizuje alias složky („Elektřina“ → `elektrina`) a zavolá `upload_pdf` MCP konektoru přes `ctx.call_mcp`. Model tak base64 nikdy neskládá ani nekopíruje. |
+
+Plugin smí volat jen MCP server `jjai_pdf`
+(`plugins.entries.jjai-workspace.mcp_allowlist`). `terminal.cwd` ukazuje na
+workspace a gateway běží s `HOME=/opt/data`, takže i soubory z `execute_code`
+zůstávají ve workspace. Dřív zděděný `HOME=/root` způsoboval u `execute_code`
+chybu `Permission denied: '/root'`. Toolset `connections` (hostované
+konektory Nous) je vypnutý, aby model nehledal jiné OneDrive API.
+`SOUL.md` popisuje postup: vytvořit PDF ve workspace, odeslat ho
+`send_file_to_onedrive`, ohlásit, že to provedl JJai, připojit odkaz a podepsat
+se. Přímý pokyn uživatele s cílem (např. „nahraj ho na OneDrive do složky
+Elektrina“) je schválení pro tuto jednu akci. U jasného zadání JJai jedná podle
+nejpravděpodobnějšího významu a předpoklad uvede, místo aby se nejdřív ptal.
+Hermes nástroje pluginů a MCP odkládá za `tool_search` (`tools.tool_search`),
+takže je model na začátku nevidí a vyhledávání česky je nenajde. `SOUL.md`
+proto uvádí jejich přesná jména a pokyn načíst je přes `tool_describe`.
+Konverzace založené před touto změnou měly uložený `cwd` `/root`; v
+`state.db` byl přepsán na workspace.
+
+Příklad zadání: „Připrav PDF se seznamem státních svátků 2027 a nahraj ho na
+OneDrive do složky Elektrina.“
+
+Omezení: na OneDrive lze posílat jen PDF, protože backend jiné typy nepřijímá.
+Nástroj předává PDF konektoru jako base64 v argumentu MCP volání (do 4 MiB).
+Pro přílohy z Outlooku bude vhodnější nástroj, který si přílohu stáhne na
+straně serveru.

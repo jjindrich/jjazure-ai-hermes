@@ -6,6 +6,10 @@ param location string = 'swedencentral'
 param createGroup bool = false
 @description('Application (client) ID, not the Entra application object ID.')
 param clientId string = '3558151f-cbd2-4603-a486-8997501bc835'
+@description('Connector Namespace (Microsoft.Web/connectorGateways) that holds the MCP connectors.')
+param connectorNamespace string = 'jjsandbox-gr1-connectors-map-egg'
+@description('MCP connectors (mcpServerConfigs) attached to JJai through the group. A sandbox opts in only at creation.')
+param mcpServerConfigs array = [ 'jjai-pdf' ]
 
 resource group 'Microsoft.App/sandboxGroups@2026-02-01-preview' = if (createGroup) {
   name: groupName
@@ -17,12 +21,12 @@ resource group 'Microsoft.App/sandboxGroups@2026-02-01-preview' = if (createGrou
 var bundle = 'jjai-egress'
 var tenantId = tenant().tenantId
 var authority = uri(environment().authentication.loginEndpoint, tenantId)
-func authorization(bundleName string, key string, format string) object => {
+func secretHeader(header string, bundleName string, key string, format string) object => {
   type: 'Transform'
   headers: [
     {
       operation: 'Set'
-      name: 'Authorization'
+      name: header
       valueRef: {
         secretRef: {
           secretId: bundleName
@@ -50,6 +54,10 @@ output sandbox object = {
     // OnDemand = portal "Auto-start stopped sandbox on incoming traffic" (wake on URL).
     { port: 9120, activationMode: 'OnDemand', auth: { anonymous: true } }
   ]
+  // The group's identity authenticates to these connectors; their connections hold the backend credentials.
+  gatewayConnections: map(mcpServerConfigs, config => {
+    resourceId: '${resourceGroup().id}/providers/Microsoft.Web/connectorGateways/${connectorNamespace}/mcpserverconfigs/${config}'
+  })
   environment: {
     // The pinned plugin selects its OAuth exchange branch by prefix. This is not a credential.
     COPILOT_GITHUB_TOKEN: 'gho_egress_placeholder'
@@ -58,18 +66,19 @@ output sandbox object = {
   }
   egressPolicy: {
     // Preserve web research for trip planning. Only the exact matches below receive credentials.
+    // The ACA egress API has no scheme match (it dropped 'scheme' before); host, path and method only.
     defaultAction: 'Allow'
     trafficInspection: 'Full'
     rules: [
       {
         name: 'copilot-token-exchange'
-        match: { host: 'api.github.com', scheme: 'https', path: '/copilot_internal/v2/token', methods: [ 'GET' ] }
-        action: authorization(bundle, 'github-oauth', 'token {value}')
+        match: { host: 'api.github.com', path: '/copilot_internal/v2/token', methods: [ 'GET' ] }
+        action: secretHeader('Authorization', bundle, 'github-oauth', 'token {value}')
       }
       {
         name: 'entra-token-exchange'
-        match: { host: split(authority, '/')[2], scheme: 'https', path: '/${tenantId}/oauth2/v2.0/token', methods: [ 'POST' ] }
-        action: authorization(bundle, 'oidc-basic', 'Basic {value}')
+        match: { host: split(authority, '/')[2], path: '/${tenantId}/oauth2/v2.0/token', methods: [ 'POST' ] }
+        action: secretHeader('Authorization', bundle, 'oidc-basic', 'Basic {value}')
       }
     ]
   }

@@ -1,6 +1,519 @@
 # JJai deployment
 
-> **Status:** Ready for Validation (Bicep + regional ACA apply)
+> **Status:** Deployed (workspace files revision, 2026-12-11)
+
+## Workspace files revision (2026-12-11)
+
+> **Revision status:** Approved — the user asked that JJai keep working files and
+> send them to OneDrive through the MCP connector, and that the failing request
+> "připrav si pdf v paměti se seznamem svátků 2027 a nahraj ho na onedrive do
+> složky Elektrina" succeeds.
+
+Root cause of the failure: the gateway (user `hermes`) inherited `HOME=/root`
+with no `terminal.cwd`, so the project-mode `execute_code` kernel resolved its
+cwd to `Path.home()` = `/root` and `Popen` failed with `Permission denied:
+'/root'` (gateway `errors.log`, 2026-12-11 19:30–19:31 UTC). MCP tools cannot be
+called from `execute_code` (sandbox allow-list: web, file, terminal only), and
+the model then tried Nous-hosted connectors (`manage_connections`).
+
+- `hermes/plugins/jjai-workspace` (new user plugin, in-process):
+  `workspace_create_pdf` (Markdown → A4 PDF, DejaVu fonts, JJai footer and
+  signature), `workspace_list_files`, `send_file_to_onedrive` (workspace-only
+  path, PDF ≤ 4 MiB, alias normalisation, `ctx.call_mcp('jjai_pdf',
+  'upload_pdf')`).
+- `hermes/config.yaml`: `terminal.cwd: /opt/data/workspace`,
+  `disabled_toolsets` + `connections`, plugin enabled with
+  `mcp_allowlist: [jjai_pdf]`.
+- `hermes/start.sh`: `HOME=$HERMES_HOME`, installs the plugin into
+  `/opt/data/plugins` on every start and merges the managed settings above into
+  the live config (idempotent, tolerates string lists).
+- `hermes/Dockerfile`: copies the plugin to `/opt/jjai/plugins`.
+- `scripts/deploy.ps1`: build context with sub-directories; `-SandboxId` also
+  uploads the plugin.
+- `hermes/SOUL.md`: workspace + OneDrive procedure; a direct request naming
+  what and where counts as approval for that one action. `hermes/SKILL.md`:
+  offer the itinerary as PDF.
+- No Azure resource changes. Rollout: `deploy.ps1 -SandboxId c67a82bf-…`
+  (same connectors, in-place; the image change applies to new sandboxes).
+
+Pre-validation evidence (2026-12-11 19:40 UTC):
+
+- Plugin test in the sandbox (hermes venv, reportlab, DejaVu) with a fake
+  `ctx`: Czech PDF created (pypdf text contains the diacritics, footer
+  "Vytvořil asistent JJai", "— JJai", author `JJai`); duplicate refused;
+  `Elektřina` → `elektrina` sent to `jjai_pdf/upload_pdf`; `unknown_folder`
+  surfaced; `../`, absolute, symlink, non-PDF and path-in-name rejected.
+- `start.sh` merge tested locally (ruamel): live-like config with a string
+  `disabled_toolsets` and an extra plugin → expected result, second run does
+  not rewrite; seed config without connectors adds no `mcp_servers`.
+- PowerShell parser 0 errors for `deploy.ps1`; `bash -n hermes/start.sh` 0.
+
+All validation checks pass (workspace files revision, resource-group Bicep recipe):
+
+- [x] 1. Core Validation (CLI, auth, build, validate, what-if) — run `validate-deployment` script for `scripts/main.bicep`
+- [x] 2. Linting (optional)
+- [x] 3. Azure Policy Validation
+- [x] Node.js runtime check (all recipes)
+
+### Section 7: Validation Proof (workspace files revision)
+
+- 2026-12-11 19:55 UTC: `validate-deployment.ps1 -Scope group -ResourceGroup
+  rg-jjsandbox -Template scripts/main.bicep` (JJAzDev Internal1): CLI, auth,
+  build, validate and what-if PASS; Create 0, Modify 0, Delete 0. The first
+  run's validate step hit a transient `ConnectionResetError(10054)`; the re-run
+  passed all five steps. `main.bicep` is unchanged by this revision.
+- `az bicep lint --file scripts/main.bicep`: only BCP081 (no type metadata for
+  `Microsoft.App/sandboxGroups@2026-02-01-preview`), unchanged.
+- Policy: `az policy assignment list -g rg-jjsandbox --disable-scope-strict-match`
+  → 0 assignments.
+- Node.js: none (Hermes image is Python; plugin uses the image's Python 3.14
+  venv with reportlab and pypdf; backend unchanged .NET 10).
+- Static RBAC: no role assignments; the plugin reaches the connector through
+  the existing `jjai_pdf` MCP server (group identity access policy unchanged).
+
+### Live verification (workspace files revision, 2026-12-11)
+
+- `deploy.ps1 -SandboxId c67a82bf-…` (19:50 UTC): connector probe
+  `jjai-pdf: jjai-pdf-upload`, files uploaded, gateway restarted once (single
+  process, `HOME=/opt/data`), live config merged (`disabled_toolsets` +
+  `connections`, `terminal.cwd`, plugin enabled with `mcp_allowlist`),
+  `hermes plugins list` → `jjai-workspace enabled user`, the three tools
+  registered; `jjai_workspace` and `jjai_pdf` enabled on every platform;
+  `connections` off.
+- E2E `hermes chat` with the user's prompt (CLI toolsets): `workspace_create_pdf`
+  → `svatky_2027.pdf`; `send_file_to_onedrive` → `elektrina`,
+  `uploadedBy: JJai`, `signed: true`, webUrl returned. `execute_code` was
+  tried first (blocked in single-query mode) and tools were deferred behind
+  `tool_search` (Czech queries found nothing).
+- `SOUL.md` follow-ups (redeployed in place): prefer `workspace_create_pdf`,
+  load deferred tools with `tool_describe` by exact name, act on the most
+  likely meaning instead of asking, end with "— JJai". Final E2E with web-UI
+  toolsets (no `execute_code`): `tool_describe` → `web_search` →
+  `workspace_create_pdf` (`svatky-2027.pdf`, 46 094 B, correct 2027 dates) →
+  `send_file_to_onedrive` (success, webUrl) → reply with link and "— JJai".
+- Web UI sessions created before the fix stored `cwd=/root`
+  (`complete.path` errors); 5 rows in `state.db` updated to
+  `/opt/data/workspace`, gateway restarted. Public `/api/status`: 0.23.6,
+  gateway running, `auth_required: true`; `/` → 302 login.
+- Test uploads in `/Test/Elektrina`: `svatky_2027.pdf`, `svatky_cr_2027.pdf`,
+  `svatky-2027.pdf` (the same three remain in the workspace).
+
+## MCP connector revision (2026-12-11)
+
+> **Revision status:** Deployed and verified (2026-12-11) — user chose a native MCP connector attached to
+> the sandbox and approved replacing the JJai sandbox (new URL; the old sandbox
+> is deleted after verification).
+
+Replace the egress-injected API key with the Connector Namespace MCP connector
+created in the portal, attached to sandbox group `jjsandbox-gr1` and to a new
+JJai sandbox.
+
+- Connector Namespace `jjsandbox-gr1-connectors-map-egg` (portal-created):
+  custom connector `McpSource-fly-hex` (`GatewayMcpServer`, `mcpServerUrl`
+  `https://<backend>/mcp`, API key sent as `X-JJai-Upload-Key`), connection
+  `Jjai-pdf-tab-fur` (`Connected`, holds the key), MCP server config
+  `jjai-pdf` (`DeveloperConnection`, API-key auth disabled).
+- Group: `aca sandboxgroup connector add --authorization system` attaches
+  `jjai-pdf` (ARM `properties.gatewayConnections`) and grants the group's
+  system identity an access policy on the connection.
+- `scripts/main.bicep`: removes `pdfUploadHost` and egress rule
+  `jjai-pdf-upload`; the sandbox output gains `gatewayConnections` from
+  `connectorNamespace` + `mcpServerConfigs`. No ARM resources change
+  (`createGroup=false`).
+- `hermes/start.sh` reads `/root/.copilot/mcp-config.json` written by ACA and
+  maps HTTP connectors (except the proxy's `adc`) to Hermes `mcp_servers`;
+  `hermes/config.yaml` drops the static `jjai_pdf` URL.
+- `scripts/deploy.ps1`: ensures group attachment, verifies the sandbox's
+  `gatewayConnections`, probes every connector from inside the sandbox before
+  the gateway starts, and `-MigrateFrom <UUID>` exports consistent SQLite
+  copies plus memories/skills/assets/preferences (SHA-256 checked) into the
+  new sandbox. `-SandboxId` refuses sandboxes with other connectors.
+- `scripts/deploy-pdf-upload.ps1`: rotation writes the key to the connection
+  through ARM (`parameterValueSet`) instead of `jjai-egress/pdf-upload-key`,
+  then verifies through the gateway.
+- Cleanup after verification: delete sandbox `f98e34d1-…` and its Entra
+  callback, remove `jjai-egress/pdf-upload-key`, disable the unused Key Vault
+  version `3e64cfb5…` (current `612f820c…` stays).
+
+Pre-validation evidence (2026-12-11 18:20–18:45 UTC):
+
+- Gateway endpoint with the operator token: `initialize` → server
+  `jjai-pdf-upload` 2.0.0, `tools/list` → `upload_pdf`, `list_pdf_folders`,
+  unapproved folder → `unknown_folder` (key forwarded).
+- Temporary sandbox `c8408744-…` (private disk, `--connection-id`, deleted):
+  ACA wrote `/root/.copilot/mcp-config.json` (`adc` + `jjai-pdf`) and
+  `IDENTITY_ENDPOINT`; with the JJai egress policy (two rules) the gateway
+  answered without client credentials: `list_pdf_folders` → `["elektrina"]`,
+  `upload_pdf` to an unapproved folder → `unknown_folder`.
+- ARM `parameterValueSet` probe: temporary connection + MCP config with the
+  16-character non-credential `not-a-credential`; backend logged
+  `PDF upload authentication rejected: invalid_length` at
+  2026-12-11T18:37:21Z (value forwarded). Both probes deleted (GET 404).
+
+All validation checks pass (MCP connector revision, resource-group Bicep recipe):
+
+- [x] 1. Core Validation (CLI, auth, build, validate, what-if) — run `validate-deployment` script for `scripts/main.bicep`
+- [x] 2. Linting (optional)
+- [x] 3. Azure Policy Validation
+- [x] Node.js runtime check (all recipes)
+
+### Section 7: Validation Proof (MCP connector revision)
+
+- 2026-12-11 18:55 UTC: `validate-deployment.ps1 -Scope group -ResourceGroup
+  rg-jjsandbox -Template scripts/main.bicep` (no parameter file, defaults):
+  CLI, auth, build, validate and what-if PASS; Create 0, Modify 0, Delete 0
+  (`createGroup=false`, outputs only). Compiled output `sandbox.gatewayConnections`
+  = `map(mcpServerConfigs, …/connectorGateways/<ns>/mcpserverconfigs/<name>)`.
+- `az bicep lint --file scripts/main.bicep`: only BCP081 (no type metadata for
+  `Microsoft.App/sandboxGroups@2026-02-01-preview`), unchanged.
+- Policy: `az policy assignment list -g rg-jjsandbox --disable-scope-strict-match`
+  returns no assignments; no non-compliant deny states. The revision creates no
+  ARM resources; the group attachment and access policy are set by `aca`.
+- Node.js: none. Hermes image `FROM nousresearch/hermes-agent@sha256:0baca7f8…`
+  (unchanged, Python gateway); backend is .NET 10 (unchanged).
+- Scripts: PowerShell parser reports 0 errors for `deploy.ps1`,
+  `deploy-pdf-upload.ps1`, `test-pdf-upload-local.ps1`. `bash -n
+  hermes/start.sh` exit 0; its MCP merge (Python, ruamel 0.18) tested locally:
+  replaces the legacy direct `jjai_pdf`, drops stale gateway connectors, keeps
+  user servers, skips `adc`, idempotent (no rewrite), `{}` → none.
+- Static RBAC: `main.bicep` declares no role assignments (only the optional
+  group with a SystemAssigned identity); connector access is a connection
+  access policy, not Azure RBAC.
+- Deploy fix (2026-12-11 19:05 UTC): the first `deploy.ps1 -MigrateFrom` run
+  stopped at `aca sandbox validate` ("unsupported sandbox manifest fields …
+  match.scheme"); no sandbox was created and its disk image was deleted.
+  `scheme` was removed from both egress rules — the live egress API had
+  already dropped it (effective rules show host/path/methods only). Re-run of
+  `validate-deployment.ps1`: all 5 PASS, 0/0/0; `aca sandbox validate`: valid.
+
+### Live verification (MCP connector revision, 2026-12-11)
+
+- Subscription confirmed by the user (JJAzDev Internal1). `jjaihermes`
+  (`main.bicep`) redeployed: Succeeded, outputs `gatewayConnections` =
+  `…/mcpserverconfigs/jjai-pdf`, egress rules `copilot-token-exchange`,
+  `entra-token-exchange`.
+- `deploy.ps1 -MigrateFrom f98e34d1-…`: data exported and SHA-256 checked,
+  new image, gateway connections validated by ACA, new sandbox
+  `c67a82bf-c4e4-41b1-8fba-ccf3af1841c6` (label `name=jjaihermes`), in-sandbox
+  probe `MCP connector jjai-pdf: jjai-pdf-upload`, data restored, callback added.
+- New UI `https://c67a82bf-c4e4-41b1-8fba-ccf3af1841c6--9120.swedencentral.adcproxy.io`:
+  `/api/status` 200, version `0.23.6`, gateway running, `auth_required: true`,
+  overall `ok`; `/` → 302 `/auth/login?provider=self-hosted`.
+- Live `/opt/data/config.yaml`: `mcp_servers.jjai_pdf` = gateway URL; gateway
+  log `MCP server 'jjai_pdf' (HTTP): registered 2 tool(s):
+  mcp__jjai_pdf__upload_pdf, mcp__jjai_pdf__list_pdf_folders`.
+- Data: `state.db` 10 sessions / 58 messages in both old and new sandbox;
+  `memories/USER.md`, `assets/avatar.png` and 13 skill categories present.
+- End-to-end `hermes chat` in the new sandbox: `list_pdf_folders` →
+  `["elektrina"]`; `upload_pdf` stored `JJai-connector-test-20261211-185804.pdf`
+  in `/Test/Elektrina` (`uploadedBy: JJai`, `signed: true`); reply signed `—JJai`.
+- Cleanup: sandbox `f98e34d1-…` deleted (only `c67a82bf-…` remains); its
+  Entra callback removed (one redirect URI left); `jjai-egress/pdf-upload-key`
+  removed (`github-oauth`, `oidc-basic` exist); Key Vault version `3e64cfb5…`
+  disabled (only `612f820c…` enabled) with temporary IP rule + secret-scoped
+  Secrets Officer, both removed: `ipRules` 0, default `Deny`, 0 operator
+  assignments; app identity keeps AcrPull and Key Vault Secrets Officer.
+- RBAC: no role assignments change. The group's system identity
+  (`9a74de07-…`) has an access policy on connection `Jjai-pdf-tab-fur`
+  (verified via ARM `accessPolicies`), alongside the portal creator's.
+
+## PDF upload MCP revision (variant A, 2026-12-11)
+
+> **Revision status:** Deployed and verified (2026-12-11); superseded by the MCP connector revision
+
+Replace the Connector Namespace path with an MCP endpoint on the existing
+backend. The REST custom connectors, their connections, access policies and
+the `jjai-pdf-upload-mcp` configuration were deleted (namespace now empty).
+
+- Backend: same `jjai-pdf-upload` app, identity, Key Vault, ACR and Germany
+  West Central environment. New image adds stateless MCP at `/mcp` (tools
+  `upload_pdf`, `list_pdf_folders`) guarded by the same `X-JJai-Upload-Key`
+  check as REST. Upload uses Graph simple upload `PUT …/{name}:/content` with
+  `conflictBehavior=fail` and signs the file `description`; personal OneDrive
+  upload sessions are no longer used (`name` in the session body returns 400
+  and `my.microsoftpersonalcontent.com` uploads return 401).
+- Key: approved rotation. A new random key is written as a new Key Vault
+  version through the ARM child resource and to sandbox-group secret
+  `jjai-egress/pdf-upload-key`; the app pins the new version. The old version
+  `1a80a294…` is disabled afterwards with a temporary IP rule and
+  secret-scoped role, both removed and verified.
+- Hermes: in-place update of sandbox `f98e34d1-…` (no replacement). Egress rule
+  `jjai-pdf-upload` injects `X-JJai-Upload-Key` from `jjai-egress` only for
+  `https://<backend host>/mcp`; `config.yaml` gains `mcp_servers.jjai_pdf`,
+  merged into the live config by `start.sh`.
+- Local verification (2026-12-11 17:08 UTC): `scripts/test-pdf-upload-local.ps1`
+  passed 8/8 against personal OneDrive (real upload to `/Test/Elektrina`
+  201 signed, duplicate 409, unknown folder 400, no key 401, MCP initialize,
+  tools/list, list_pdf_folders, unknown folder isError).
+
+All validation checks pass (MCP revision, resource-group Bicep recipe):
+
+- [x] 1. Core Validation (CLI, auth, build, validate, what-if) for
+  `scripts/pdf-upload.bicep` (app revision) and `scripts/main.bicep` (egress).
+- [x] 2. Linting (optional).
+- [x] 3. Azure Policy Validation.
+- [x] Node.js runtime check (no Node.js app in scope).
+
+### Section 7: Validation Proof (MCP revision)
+
+- 2026-12-11 17:15 UTC: `validate-deployment.ps1 -Scope group -ResourceGroup
+  rg-jjsandbox -Template scripts/pdf-upload.bicep` with the previous
+  `jjai-pdf-app-gwc` parameters, a candidate image tag and the pinned key
+  version: all 5 steps PASS. What-if creates and deletes no resources; the
+  counted deletes are server-default properties. Resource-level changes:
+  app image/secret reference, and the vault firewall `ipRules` entry
+  `188.75.170.1/32` (temporary operator access) is removed, matching the
+  approved default-deny design (user confirmed removal).
+- `validate-deployment.ps1` for `scripts/main.bicep` (no resources with
+  `createGroup=false`, outputs only): all steps PASS, 0/0/0 changes.
+- `az bicep lint` on both templates: no findings beyond BCP081 type metadata.
+- Policy: no deny assignments in scope; existing Azure Security Baseline audit
+  findings on the vault and registry are unchanged by this revision.
+- `dotnet test connectors.tests/JJai.PdfUpload.Tests.csproj`: 16 passed. .NET 10
+  backend; Hermes image is Python. No Node.js runtime applies.
+- `dotnet build connectors/JJai.PdfUpload.csproj -c Release`: 0 warnings, 0 errors.
+- Static RBAC (`pdf-upload.bicep` lines 39–99): the dedicated identity has only
+  AcrPull scoped to the registry and Key Vault Secrets Officer scoped to the
+  vault (needed to persist rotated refresh tokens). The template grants nothing
+  to the sandbox or operators; operator `Key Vault Secrets User` on the vault
+  is temporary and removed after disabling the old key version.
+
+### Live verification (MCP revision, 2026-12-11)
+
+- `scripts/deploy-pdf-upload.ps1 -RotateKey`: new Key Vault version
+  `3e64cfb5…` and sandbox secret `jjai-egress/pdf-upload-key`; ACR run `dt4`
+  built `jjai-pdf-upload:pdf-mcp-20261211-1817`; revision
+  `jjai-pdf-upload--0000001` ready with the new pinned version. `/healthz` 204,
+  MCP 401 without key, `tools/list` = `upload_pdf`, `list_pdf_folders`,
+  unapproved folder rejected.
+- Old key version `1a80a294…` disabled (`set-attributes --enabled false`
+  succeeded; a subsequent read of that version was refused). The temporary
+  IP rule, the secret-scoped roles and the operator's vault-wide
+  `Key Vault Secrets User` were removed: vault `ipRules` empty, default
+  `Deny`, 0 operator assignments on the vault. The identity keeps AcrPull and
+  Key Vault Secrets Officer.
+- `jjaihermes` (`main.bicep`) redeployed for outputs; `deploy.ps1 -SandboxId
+  f98e34d1-…` applied egress (rule `jjai-pdf-upload`, header
+  `X-JJai-Upload-Key`, path `/mcp`) and the new config. Live
+  `/opt/data/config.yaml` contains `mcp_servers.jjai_pdf`; gateway log
+  `MCP server 'jjai_pdf' (HTTP): registered 2 tool(s)`; `hermes mcp test
+  jjai_pdf` lists both tools.
+- End-to-end from the sandbox through the egress proxy: `list_pdf_folders`
+  returned `["elektrina"]`; `upload_pdf` stored
+  `JJai-prod-test-20261211-185029.pdf` in `/Test/Elektrina` with
+  `signed: true` (Key Vault refresh token → Graph simple upload).
+- Hermes UI: `/api/status` HTTP 200, version `0.23.6`, gateway running,
+  `auth_required: true`; `/` redirects to `/auth/login`.
+
+## Outlook.com connector integration (2026-12-09)
+
+### Phase 1: PDF upload to personal OneDrive
+
+> **Integration status:** Network bootstrap deployed; OneDrive configured; deployment retargeted to Germany West Central after Sweden Central capacity exhaustion.
+
+- Keep the existing JJai sandbox and connector gateway. This phase adds PDF
+  upload only; Outlook automation and Excel updates are out of scope.
+- Configure an explicit `alias -> OneDrive folder item ID` allowlist in the
+  upload backend. Current entry: `elektrina` for `/Test/Elektrina`.
+  Resolve the configured path under the signed-in personal account during
+  setup. Reject unknown aliases; do not accept a path or item ID from JJai.
+- The folder is outside `Apps/JJai`. The backend needs delegated Graph
+  `Files.ReadWrite` consent for the personal account. This permission is not
+  folder-scoped; the backend enforces the allowlist. Keep Graph credentials
+  and the refresh token outside the sandbox and custom connector.
+- Define a custom REST connector exposing only `UploadPdf` against a small,
+  authenticated ASP.NET Core .NET 10 service. Keep the endpoint and payload,
+  replace the Functions key with a dedicated connector key from Key Vault,
+  and reject unauthorized calls before reading the payload. Use Graph conflict
+  behavior `fail`. Expose no list, read, update or delete operation.
+- Host the service on a separate ACA Consumption workload profile in Germany
+  West Central with HTTPS ingress and zero minimum replicas, not in the Hermes
+  sandbox. Keep its ACR and Key Vault in Sweden Central. Build a
+  Linux container and pull it from a private ACR with the existing design's
+  user-assigned identity. Keep refresh token storage in Key Vault.
+- Bootstrap Bicep without deploying the app, then publish a versioned image
+  and deploy the app after the operator configures the connector key and
+  approved folder IDs. Use no Functions plan or storage account.
+- Keep the service and connector definition under `connectors/` and deployment
+  Bicep under `scripts/`. Verify the preview gateway can create and
+  invoke the custom REST connector with backend authentication before
+  integrating Hermes. If attaching the connection requires replacing the
+  live sandbox, stop and request separate approval.
+- Verify with a test PDF: upload to `elektrina` succeeds, a repeated filename
+  cannot overwrite it, and unknown aliases, paths, non-PDFs and unauthenticated
+  calls are rejected. Do not obtain personal-account consent before approval.
+  The C# `setup` command still resolves configured paths and stores the token.
+- Local verification: the Linux x64 publish and C# tests pass. The service
+  returns 204 on `/healthz`, 401 without the key, and 400 for an unlisted folder.
+  Bicep compiles to a Consumption app with zero minimum replicas, no Functions
+  plan and no storage account. The local Bicep version lacks types for the
+  ACR API version, which is advertised by the Azure provider.
+- The `jjai-pdf-bootstrap` deployment succeeded in `rg-jjsandbox` (Sweden
+  Central). ACR build `dt1` published the Linux amd64 image `jjai-pdf-upload:pdf-v1`.
+- The inherited SFI Key Vault policy (`KeyVaultPublicNetworkModify`) disabled
+  public network access on the new vault. No private endpoint exists; the
+  operator's data-plane access returned `ForbiddenByConnection`. The approved
+  temporary operator role was removed without writing secrets during that attempt.
+- The resource group now qualifies for the policy exception. The approved
+  network bootstrap leaves the Key Vault firewall at default-deny and
+  allows only the dedicated ACA subnet through a Key Vault service endpoint.
+  The setup host used rotating egress IPs, so the temporary rule and role
+  were removed. Seed secrets via the supported ARM child resource instead;
+  it does not need operator access to the vault's data plane. The dedicated
+  external ACA environment incurs load balancer and public IP charges even
+  at zero replicas.
+- The personal-account consent resolved `/Test/Elektrina`; both the API key
+  and refresh token are stored in Key Vault. ACR run `dt2` published
+  `jjai-pdf-upload:pdf-v2`. Live connector invocation is still pending. Do not
+  silently substitute a region or replace the sandbox.
+- `jjai-pdf-app` passed provider validation for Sweden Central, but Azure could not provision
+  `cae-jjai-pdf-fiv6psfk5vqje` in Sweden Central
+  (`ManagedEnvironmentCapacityHeavyUsageError`). No Container App or custom
+  connector was created. The managed infrastructure resource group does
+  not exist. The original JJai sandbox is unchanged.
+- The user selected a dedicated environment in Germany West Central. The
+  deployment template separates the ACA/VNet region from the existing
+  Sweden Central vault, registry and identity. Validate the cross-region
+  Key Vault service-endpoint rule before provisioning.
+
+All validation checks pass (PDF upload, resource-group Bicep recipe):
+
+- [x] Bootstrap core validation: CLI, authentication, build, ARM validate and
+  what-if. No updates or deletions in the bootstrap preview.
+- [ ] Linting (optional; local Bicep reports unavailable ACR type metadata).
+- [x] Azure Policy scoped assignment discovery and provider validation for
+  the bootstrap. No policy changes; the CLI cannot read one assignment by
+  its direct management-group URL.
+- [x] Repeat provider validation for the app stage after the image and Key
+  Vault API key exist.
+
+#### Validation Proof (PDF upload bootstrap)
+
+- `validate-deployment.ps1` for `scripts/pdf-upload.bicep` with an unused
+  placeholder client ID and no image tag: PASS; ARM preview 6 creates,
+  0 modifications, 0 deletions. No app is targeted by this stage.
+- `dotnet test connectors.tests/JJai.PdfUpload.Tests.csproj`: 11 passed.
+  Backend is ASP.NET Core .NET 10 throughout; no Node.js runtime applies.
+- Static RBAC: the dedicated identity has AcrPull on only the new registry
+  and Key Vault Secrets Officer on only the new vault, needed to save rotated
+  refresh secrets. The group and sandbox receive no Graph privileges.
+- Network bootstrap revalidation (2026-12-09 16:00 UTC): the Bicep validation
+  helper passed with the actual consumer app ID and no image tag. The full
+  ARM what-if showed one VNet create, the scoped vault firewall change, and
+  provider default/reference differences for the existing registry and
+  role assignments; it showed no resource deletions or sandbox changes.
+- PDF app-stage preflight (2026-12-09, after OneDrive consent): the Bicep
+  validation helper passed with `pdf-v2`, the confirmed `elektrina` folder
+  mapping, and the Key Vault API key in place. The full preflight for this
+  topology previews a dedicated Consumption environment and app, not a
+  change to the existing sandbox.
+
+#### PDF authentication diagnostic revision
+
+> **Revision status:** Validated for the existing `jjai-pdf-upload` app in
+> Germany West Central (`rg-jjsandbox`, JJAzDev Internal1).
+
+Use the existing private ACR and deploy only the backend image. Keep the
+current Key Vault version, app configuration, identity, RBAC, and sandbox.
+Record only the auth failure classification in the application log, never
+the header value or the key. Probe with an unapproved folder alias; do not
+upload a file to OneDrive.
+
+All validation checks pass for the diagnostic revision:
+
+- [x] Core Azure CLI validation (authentication, compile, provider validation
+  and app-only what-if).
+- [x] Build the .NET 10 app and versioned Linux image.
+- [x] Check Azure policy and unchanged least-privilege RBAC.
+
+##### Section 7: Validation Proof (diagnostic revision)
+
+- 2026-12-11 UTC: `validate-deployment.ps1` passed CLI authentication, Bicep
+  build, provider validation and what-if. The detailed JSON preview targeted
+  only the existing `jjai-pdf-upload` app, with one modification and no
+  resource creates or deletes. The planned mutation changes only the image
+  and revision suffix, preserving the pinned Key Vault reference.
+- `dotnet test .\connectors.tests\JJai.PdfUpload.Tests.csproj --nologo -v minimal`:
+  14 passed. The existing Dockerfile uses .NET 10, not Node.js. Local Docker
+  was unavailable; the private ACR Linux amd64 build `dt3` succeeded and
+  published `jjai-pdf-upload:pdf-v3-authdiag-20261211`.
+- Azure Policy assignments were checked at the app scope; provider validation
+  passed. Existing AcrPull on the registry and Key Vault Secrets Officer on
+  the dedicated vault are unchanged. No policy or authorization changes are
+  in scope.
+
+##### Live verification
+
+- Revision `jjai-pdf-upload--authdiag-20261211` was deployed and healthy with
+  100% of app traffic; `/healthz` returned HTTP 204. The pinned Key Vault
+  reference was preserved.
+- The MCP call logged `missing_header` at `2026-12-11T12:01:59.3062078Z`.
+  Direct Connector Namespace invocation also logged `missing_header` at
+  `2026-12-11T12:03:23.0629807Z` (ARM request ID
+  `swedencentral:712f2f6d-6ce6-4459-96eb-ed31c091b30c`). Both calls received
+  the backend's HTTP 401. The imported and generated Swagger definitions
+  both retain the global API-key requirement.
+- At `2026-12-11T12:03:49.8184454Z`, calling the Container App directly with
+  a dummy key returned HTTP 401 and logged `invalid_length`. This confirms
+  the app receives the header when sent. The existing gateway configuration
+  does not send it; the cause within that configuration or the platform is
+  not yet established. No probe reached Microsoft Graph or wrote to OneDrive.
+- The portal-created `jjai-pdf-upload-v2` provisioned successfully with
+  `ProxyInvoke`. Its review and overview show API-key authentication with
+  `X-JJai-Upload-Key`, and both Swagger definitions retain `UploadPdf` and
+  the global security requirement. Unlike the existing connector, its
+  resource has no `connectionParameters`, and the Authentication step of
+  Create Connection only asks for a name. The draft was not saved; the MCP
+  configuration still references `jjai-pdf-upload-key`.
+- Reimporting the original Swagger on `v2` with a `securestring` declaration
+  returned HTTP 200, but an independent ARM GET showed no persisted
+  `connectionParameters`. A separate diagnostic connection to the original
+  connector, where `uploadKey` is declared, accepted ARM `parameterValues`
+  with a deliberately invalid value and reported `Connected`. Its no-write
+  call still logged `missing_header` at `2026-12-11T13:45:33.3877366Z` (ARM
+  request ID `swedencentral:f09657b5-91eb-49fd-9aba-5385689bbba7`). The
+  diagnostic connection was removed and its absence verified. No valid key
+  was read, changed, or saved in either experiment.
+
+### Earlier discovery
+
+> **Integration status:** Planning; no connector deployment approved yet.
+
+- Use the existing ACA Sandbox and connector gateway, not a separate Logic App.
+- Detect electricity invoices with the Outlook.com connector and wake JJai.
+- Upload invoice attachments to personal OneDrive; do not assume that exposing
+  only an upload action limits the connection's underlying OAuth permissions.
+- Investigate personal OneDrive connector availability and enforceable upload
+  scope before selecting an implementation. Do not silently substitute Graph
+  authentication or grant whole-drive access.
+- Preserve the existing Excel consumption tracking requirement.
+- Pending: confirm available upload operations, authorization scope, trigger
+  configuration, and present a concrete deployment plan for approval.
+- Read-only discovery: this gateway returns 404 for `managedApis/onedrive`;
+  Outlook.com and Excel Online (OneDrive) are present; `triggerConfigs` is empty.
+- Gateway-advertised Excel OAuth scope includes `Files.ReadWrite.All`; selecting
+  an Excel file or exposing one action does not establish a folder boundary.
+- Microsoft Graph `Files.ReadWrite.AppFolder` enforces access only to the
+  application's `Apps/<application-name>` folder, including file uploads.
+  It is read/write within that folder, not append-only or write-only.
+- Pending user decision: accept `Apps/JJai` as the storage boundary and investigate
+  a custom connector with app-folder OAuth in this gateway. Support for that
+  custom configuration is not yet established. Do not consent to the stock
+  broad-permission Excel connector if folder isolation is required.
+- User clarified: require creating new files only, with no read or delete access.
+  App-folder read/write consent does not meet that requirement by itself.
+- Integration blocked pending an approved authorization architecture: personal
+  OneDrive does not expose a documented create-only OAuth permission. A trusted
+  upload broker could enforce create-only access for JJai, but its own credential
+  would still have broader app-folder rights. This is not equivalent to a
+  create-only provider credential, and has not been approved or deployed.
+- Existing Excel comparisons and row updates need a separate explicit access
+  decision; upload-only access cannot provide those operations.
+- Verified 2026-12-09: the personal `onedrive` managed API returns 404 in both
+  swedencentral and westeurope, not only in this gateway. OneDrive "Request files"
+  (upload-only links) is available only for work/school accounts, not personal
+  OneDrive. Conclusion: no compliant create-only option exists for personal
+  OneDrive via the ACA connector; nothing deployed.
 
 ## Wake on URL: port `activationMode: OnDemand` (2026-12-09)
 

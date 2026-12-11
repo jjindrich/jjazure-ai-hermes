@@ -7,10 +7,13 @@ param(
     [string]$AllowedUser = 'jjadmin@jjazdev.org',
     [string]$RestoreArchive,
     # Update this existing sandbox in place (keeps its UUID, URL and data) instead of creating one.
-    [guid]$SandboxId
+    [guid]$SandboxId,
+    # Create a new sandbox and move JJai's data from this one into it. The old sandbox is not deleted.
+    [guid]$MigrateFrom
 )
 $ErrorActionPreference = 'Stop'
-if ($SandboxId -and $RestoreArchive) { throw 'RestoreArchive applies only to a new sandbox.' }
+if ($SandboxId -and ($RestoreArchive -or $MigrateFrom)) { throw 'RestoreArchive and MigrateFrom apply only to a new sandbox.' }
+if ($RestoreArchive -and $MigrateFrom) { throw 'Use either RestoreArchive or MigrateFrom.' }
 $PSNativeCommandUseErrorActionPreference = $true
 # Only operations outside ARM: image build, regional sandbox apply, Entra callback.
 $outputs = az deployment group show --subscription $Subscription -g $ResourceGroup -n $Deployment --query properties.outputs -o json | ConvertFrom-Json -AsHashtable
@@ -31,6 +34,16 @@ foreach ($rule in $spec.egressPolicy.rules) {
     $ref = $rule.action.headers[0].valueRef.secretRef
     aca sandboxgroup secret show --group $group --name $ref.secretId --key $ref.secretKey | Out-Null
 }
+# A sandbox can use only MCP connectors attached to its group, and opts in to them only at creation.
+$connections = @($spec.gatewayConnections | ForEach-Object resourceId)
+function Get-ConnectorSet($Sandbox) { (@($Sandbox.gatewayConnections | ForEach-Object resourceId) | Sort-Object) -join ' ' }
+$attached = @(aca sandboxgroup connector list --group $group -o json | ConvertFrom-Json)
+foreach ($connection in $connections) {
+    if (-not ($attached | Where-Object resourceId -eq $connection)) {
+        # Also grants the group's system identity an access policy on the connector's connection.
+        aca sandboxgroup connector add --group $group --connection-id $connection --authorization system | Out-Null
+    }
+}
 $client = $spec.environment.HERMES_DASHBOARD_OIDC_CLIENT_ID
 $app = az ad app show --id $client --query '{id:id,audience:signInAudience}' -o json | ConvertFrom-Json
 $sp = az ad sp show --id $client --query '{id:id,required:appRoleAssignmentRequired}' -o json | ConvertFrom-Json
@@ -43,15 +56,58 @@ if ($app.audience -ne 'AzureADMyOrg' -or !$user.accountEnabled -or !$sp.required
 }
 
 $tmp = New-TemporaryFile
+$archive = $null
 $context = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) "jjai-build-$([guid]::NewGuid())")
-$inputs = 'Dockerfile', 'config.yaml', 'SOUL.md', 'SKILL.md', 'start.sh'
+$inputs = 'Dockerfile', 'config.yaml', 'SOUL.md', 'SKILL.md', 'start.sh',
+    'plugins/jjai-workspace/plugin.yaml', 'plugins/jjai-workspace/__init__.py'
 $hermes = Join-Path $PSScriptRoot '..' 'hermes'
 try {
     # Do not let the remote build client upload the checkout, backups or ignored files.
-    foreach ($file in $inputs) { Copy-Item -LiteralPath (Join-Path $hermes $file) -Destination $context }
+    foreach ($file in $inputs) {
+        $target = Join-Path $context.FullName $file
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+        Copy-Item -LiteralPath (Join-Path $hermes $file) -Destination $target
+    }
+    if ($MigrateFrom) {
+        # Consistent SQLite copies plus user data; no .env, auth caches, locks, sessions or old configuration.
+        $export = @'
+set -eu
+rm -f /tmp/jjai-state.tgz
+/command/s6-setuidgid hermes /opt/hermes/.venv/bin/python - <<'PY'
+import hashlib, os, sqlite3, tarfile, tempfile
+from contextlib import closing
+src = '/opt/data'
+keep = lambda m: None if m.name.endswith('.lock') or not (m.isdir() or m.isfile()) else m
+with tempfile.TemporaryDirectory() as tmp, tarfile.open('/tmp/jjai-state.tgz', 'w:gz') as archive:
+    for name in ['state.db', 'kanban.db', 'projects.db', 'response_store.db', 'runs_idempotency.db', 'cron/executions.db']:
+        if os.path.isfile(os.path.join(src, name)):
+            copy = os.path.join(tmp, name.replace('/', '_'))
+            with closing(sqlite3.connect(os.path.join(src, name))) as live, closing(sqlite3.connect(copy)) as backup:
+                live.backup(backup)
+            archive.add(copy, name)
+    for name in ['ui-preferences.json', 'channel_directory.json', 'memories', 'skills', 'assets']:
+        if os.path.exists(os.path.join(src, name)):
+            archive.add(os.path.join(src, name), name, filter=keep)
+with open('/tmp/jjai-state.tgz', 'rb') as f:
+    print(hashlib.sha256(f.read()).hexdigest())
+PY
+'@
+        $digest = aca sandbox exec --group $group --id $MigrateFrom -c ($export -replace "`r", '') |
+            Where-Object { $_ -match '^[0-9a-f]{64}$' } | Select-Object -Last 1
+        if (-not $digest) { throw "Could not export JJai data from $MigrateFrom." }
+        $archive = Join-Path ([IO.Path]::GetTempPath()) "jjai-state-$([guid]::NewGuid()).tgz"
+        aca sandbox fs cp --group $group "${MigrateFrom}:/tmp/jjai-state.tgz" $archive
+        aca sandbox exec --group $group --id $MigrateFrom -c 'rm -f /tmp/jjai-state.tgz' | Out-Null
+        if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $digest) { throw 'State archive was corrupted in transfer.' }
+        $RestoreArchive = $archive
+        Write-Host "Exported JJai data from $MigrateFrom."
+    }
     if ($SandboxId) {
-        # Labels, image and environment of an existing sandbox are immutable; only egress and files change.
+        # Labels, image, environment and MCP connectors of an existing sandbox are immutable; only egress and files change.
         $sandbox = aca sandbox get --group $group --id $SandboxId -o json | ConvertFrom-Json
+        if ((Get-ConnectorSet $sandbox) -ne (($connections | Sort-Object) -join ' ')) {
+            throw "Sandbox $SandboxId has other MCP connectors than Bicep; they are fixed at creation. Use -MigrateFrom $SandboxId."
+        }
         $spec.egressPolicy | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $tmp -Encoding utf8NoBOM
         aca sandbox egress apply --group $group --id $SandboxId --file $tmp | Out-Null
     } else {
@@ -66,7 +122,8 @@ try {
     $id = [guid]$sandbox.id
     $port = @($sandbox.ports | Where-Object port -eq 9120)
     if ($id -eq [guid]::Empty -or $port.Count -ne 1 -or (!$SandboxId -and $sandbox.sourcesRef.diskImage.id -ne $spec.diskId) -or
-        $port[0].url -ne "https://$id--9120.$env:ACA_REGION.adcproxy.io") { throw 'Unexpected sandbox, image or HTTPS port.' }
+        (Get-ConnectorSet $sandbox) -ne (($connections | Sort-Object) -join ' ') -or
+        $port[0].url -ne "https://$id--9120.$env:ACA_REGION.adcproxy.io") { throw 'Unexpected sandbox, image, MCP connectors or HTTPS port.' }
     $url = $port[0].url
     Write-Host "Sandbox: $id ($url)"
     $effective = aca sandbox egress show --group $group --id $id -o json | ConvertFrom-Json
@@ -82,12 +139,38 @@ try {
         if ($actual.Count -ne 1 -or $actual.match.host -ne $expected.match.host -or $actual.match.path -cne $expected.match.path -or
             ($actual.match.methods -join ',') -ne ($expected.match.methods -join ',') -or
             ($actual.match.scheme -and $actual.match.scheme -ne 'https') -or $actual.action.type -ne 'Transform' -or
-            $header.Count -ne 1 -or $header.name -ne 'Authorization' -or $header.operation -ne 'Set' -or
+            $header.Count -ne 1 -or $header.name -ne $expected.action.headers[0].name -or $header.operation -ne 'Set' -or
             $secret.secretId -cne $ref.secretId -or $secret.secretKey -cne $ref.secretKey -or $secret.format -cne $ref.format) {
             throw "Egress rule $($expected.name) differs from Bicep; gateway remains stopped."
         }
     }
     if ($sandbox.state -eq 'Stopped') { aca sandbox resume --group $group --id $id | Out-Null }
+    if ($connections) {
+        # Every connector must answer through the egress proxy, which adds the group identity's token.
+        $probe = @'
+set -eu
+/opt/hermes/.venv/bin/python - __NAMES__ <<'PY'
+import json, sys, urllib.request
+servers = json.load(open('/root/.copilot/mcp-config.json'))['mcpServers']
+body = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {
+    'protocolVersion': '2025-06-18', 'capabilities': {}, 'clientInfo': {'name': 'jjai-deploy', 'version': '1'}}}).encode()
+for name in sys.argv[1:]:
+    request = urllib.request.Request(servers[name]['url'], body, {
+        'Content-Type': 'application/json', 'Accept': 'application/json, text/event-stream'})
+    with urllib.request.urlopen(request, timeout=90) as response:
+        text = response.read().decode()
+    data = json.loads(''.join(l[5:] for l in text.splitlines() if l.startswith('data:')) or text)
+    print(f"MCP connector {name}: {data['result']['serverInfo']['name']}")
+PY
+'@
+        $names = $connections | ForEach-Object { ($_ -split '/')[-1] }
+        $probe = ($probe -replace "`r", '').Replace('__NAMES__', ($names -join ' '))
+        $answers = aca sandbox exec --group $group --id $id -c $probe
+        foreach ($name in $names) {
+            if (-not ($answers -match "^MCP connector $([regex]::Escape($name)): ")) { throw "MCP connector $name does not answer; gateway remains stopped." }
+        }
+        $answers | Where-Object { $_ -like 'MCP connector *' } | ForEach-Object { Write-Host $_ }
+    }
     if ($RestoreArchive) {
         aca sandbox fs cp --group $group $RestoreArchive "${id}:/tmp/jjai-state.tgz"
         $restore = @'
@@ -123,7 +206,9 @@ rm /tmp/jjai-state.tgz
     $confirmed = az rest -u $appUri --query web.redirectUris -o json | ConvertFrom-Json
     if ($callback -cnotin $confirmed) { throw 'Entra callback was not saved; gateway remains stopped.' }
     if ($SandboxId) {
-        foreach ($file in $inputs[1..4]) { aca sandbox fs cp --group $group (Join-Path $context.FullName $file) "${id}:/tmp/jjai-update-$file" }
+        foreach ($file in $inputs | Select-Object -Skip 1) {
+            aca sandbox fs cp --group $group (Join-Path $context.FullName $file) "${id}:/tmp/jjai-update-$(Split-Path -Leaf $file)"
+        }
         $vars = ($spec.environment.GetEnumerator() | ForEach-Object { "$($_.Key)='$($_.Value)'" }) -join ' '
         # Same layout as the image. Older sandboxes carry legacy secrets in their environment; drop them for the gateway.
         $update = @"
@@ -134,6 +219,9 @@ install -m 644 jjai-update-config.yaml /opt/hermes/cli-config.yaml.example
 install -m 644 jjai-update-SOUL.md /opt/hermes/docker/SOUL.md
 install -D -m 644 jjai-update-SKILL.md /opt/hermes/skills/travel/trip-planner/SKILL.md
 install -o hermes -g hermes -m 600 jjai-update-SOUL.md /opt/data/SOUL.md
+install -d -m 755 /opt/jjai/plugins/jjai-workspace
+for f in plugin.yaml __init__.py; do sed 's/\r`$//' jjai-update-`$f > /opt/jjai/plugins/jjai-workspace/`$f; done
+chmod 644 /opt/jjai/plugins/jjai-workspace/*
 rm -rf jjai-update-* /opt/jjai/config.yaml /opt/jjai/SOUL.md /opt/jjai/skills /opt/data/.jjai-volume-ready /opt/data/.jjai-configured
 pkill -TERM -f '[g]ateway run --no-supervise' || true
 for i in `$(seq 30); do pgrep -f '[g]ateway run --no-supervise' >/dev/null || break; sleep 1; done
@@ -147,11 +235,11 @@ env -u HERMES_DASHBOARD_OIDC_CLIENT_SECRET -u TRIP_COPILOT_TOKEN PATH="/command:
         aca sandbox exec --group $group --id $id -c "printf '%s' '$url' > /opt/jjai/public-url.tmp && mv /opt/jjai/public-url.tmp /opt/jjai/public-url"
     }
     Write-Output $url
+    if ($MigrateFrom) { Write-Host "Old sandbox $MigrateFrom was kept. Delete it and its callback only after checking the new UI and data." }
 } finally {
-    foreach ($file in $inputs) {
-        $path = Join-Path $context.FullName $file
-        if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path }
-    }
-    [IO.Directory]::Delete($context.FullName)
+    # The context holds only the copied inputs; the remote build does not write into it.
+    if (Test-Path -LiteralPath $context.FullName) { Remove-Item -LiteralPath $context.FullName -Recurse -Force }
     Remove-Item -LiteralPath $tmp
+    # The exported archive holds personal conversations and memory.
+    if ($archive -and (Test-Path -LiteralPath $archive)) { Remove-Item -LiteralPath $archive }
 }
