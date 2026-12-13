@@ -81,7 +81,11 @@ public sealed class EmailProcessor
             : string.Empty;
 
         return "An automated personal Outlook.com email trigger woke JJai. "
-             + "Follow the preloaded `electricity-billing` skill strictly.\n\n"
+             + "Follow the preloaded `electricity-billing` skill strictly. "
+             + "The final reply must start with exactly one status line: "
+             + "`STATUS: ELECTRICITY_BILLING` for a qualifying invoice, even if archiving or Excel updates fail; "
+             + "`STATUS: IGNORED` only when no qualifying invoice is found. "
+             + "Never put other status lines in the reply body.\n\n"
              + "Verified PDF attachments saved inside `/opt/data/workspace` (trusted paths):\n"
              + string.Join('\n', attLines)
              + "\n\n"
@@ -159,13 +163,14 @@ public sealed class EmailProcessor
 
         var run = _invokeHermes(prompt);
         var output = (run.Stdout ?? string.Empty).Trim();
-        var isIgnored = output.Contains("STATUS: IGNORED", StringComparison.Ordinal) &&
-                        !output.Contains("STATUS: ELECTRICITY_BILLING", StringComparison.Ordinal);
+        var statusLine = output.Split('\n', 2)[0].TrimEnd('\r');
+        var isIgnored = statusLine == "STATUS: IGNORED";
+        var hasStatus = isIgnored || statusLine == "STATUS: ELECTRICITY_BILLING";
 
         string classification;
         string? chatSessionId = null;
 
-        if (run.ExitCode == 0)
+        if (run.ExitCode == 0 && hasStatus)
         {
             processed.Add(fp);
             SaveProcessedIds(processed);
@@ -209,7 +214,10 @@ public sealed class EmailProcessor
         else
         {
             classification = "error";
-            _logger?.LogError("Hermes exited with {ExitCode}: {Stderr}", run.ExitCode, Trunc(run.Stderr, 500));
+            if (run.ExitCode == 0)
+                _logger?.LogError("Hermes response missing a valid leading status line: {Output}", Trunc(output, 500));
+            else
+                _logger?.LogError("Hermes exited with {ExitCode}: {Stderr}", run.ExitCode, Trunc(run.Stderr, 500));
         }
 
         var result = new EmailProcessResult(
@@ -220,7 +228,8 @@ public sealed class EmailProcessor
             SkippedCount: skipped.Count,
             ExitCode: run.ExitCode,
             Status: classification,
-            ChatSessionId: chatSessionId);
+            ChatSessionId: chatSessionId,
+            Error: run.ExitCode == 0 && !hasStatus ? "invalid_hermes_status" : null);
 
         AppendLog(result);
         return result;

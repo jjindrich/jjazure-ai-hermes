@@ -1,5 +1,3 @@
-using System.Security.Cryptography;
-using System.Text.Json;
 using System.Text.RegularExpressions;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging;
@@ -11,7 +9,10 @@ public interface IWebUiNotifier
     string? Notify(string sender, string subject, string receivedAt, IReadOnlyList<SavedPdf> savedPdfs, string output);
 }
 
-public sealed partial class HermesWebUiNotifier(TriggerOptions options, ILogger<HermesWebUiNotifier>? logger = null)
+public sealed partial class HermesWebUiNotifier(
+    TriggerOptions options,
+    ILogger<HermesWebUiNotifier>? logger = null,
+    Func<string>? createSession = null)
     : IWebUiNotifier
 {
     public static string StripStatusLine(string output)
@@ -59,7 +60,7 @@ public sealed partial class HermesWebUiNotifier(TriggerOptions options, ILogger<
     }
 
     /// <summary>
-    /// Inserts a native unread <c>source='local'</c> chat session into Hermes's SQLite <c>state.db</c>.
+    /// Creates a native session through the gateway, then stores its unread notification in SQLite.
     /// Hermes's SQLite triggers automatically maintain FTS5 indexes, <c>display_order</c>, <c>message_uid</c>,
     /// and <c>sessions_list_revision</c>.
     /// </summary>
@@ -70,6 +71,7 @@ public sealed partial class HermesWebUiNotifier(TriggerOptions options, ILogger<
         IReadOnlyList<SavedPdf> savedPdfs,
         string output)
     {
+        string? sessionId = null;
         try
         {
             var dbPath = options.StateDbPath;
@@ -79,23 +81,11 @@ public sealed partial class HermesWebUiNotifier(TriggerOptions options, ILogger<
                 return null;
             }
 
-            var sessionId = "local-" + Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32));
+            sessionId = createSession is null ? HermesGatewaySession.Create(options) : createSession();
             var title = BuildChatTitle(subject, output);
             var userNotice = BuildUserNotice(sender, subject, receivedAt, savedPdfs);
             var assistantBody = StripStatusLine(output);
             var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0;
-
-            var originJson = JsonSerializer.Serialize(new
-            {
-                platform = "local",
-                chat_id = sessionId,
-                chat_name = (string?)null,
-                chat_type = "dm",
-                user_id = options.ChatUserId,
-                user_name = (string?)null,
-                thread_id = (string?)null,
-                chat_topic = (string?)null,
-            });
 
             var connStr = new SqliteConnectionStringBuilder
             {
@@ -115,30 +105,38 @@ public sealed partial class HermesWebUiNotifier(TriggerOptions options, ILogger<
 
             using var tx = conn.BeginTransaction();
 
-            using (var insertSession = conn.CreateCommand())
+            using (var findTitle = conn.CreateCommand())
             {
-                insertSession.Transaction = tx;
-                insertSession.CommandText = """
-                    INSERT INTO sessions (
-                        id, source, created_source, user_id, session_key, chat_id, chat_type,
-                        origin_json, started_at, message_count, cwd, title, title_source,
-                        last_activity_at, profile_name, last_read_at
-                    ) VALUES (
-                        $id, 'local', 'local', $userId, $sessionKey, $chatId, 'dm',
-                        $originJson, $startedAt, 2, $cwd, $title, 'user',
-                        $lastActivityAt, 'default', 0.0
-                    );
+                findTitle.Transaction = tx;
+                findTitle.CommandText = "SELECT EXISTS(SELECT 1 FROM sessions WHERE title = $title)";
+                var titleParameter = findTitle.Parameters.AddWithValue("$title", title);
+                var baseTitle = title;
+                for (var suffix = 2; Convert.ToInt64(findTitle.ExecuteScalar()) != 0; suffix++)
+                {
+                    title = $"{baseTitle} ({suffix})";
+                    titleParameter.Value = title;
+                }
+            }
+
+            using (var updateSession = conn.CreateCommand())
+            {
+                updateSession.Transaction = tx;
+                updateSession.CommandText = """
+                    UPDATE sessions
+                    SET message_count = 2, title = $title, title_source = 'user',
+                        last_activity_at = $lastActivityAt, last_read_at = 0.0
+                    WHERE id = $id AND message_count = 0
+                        AND NOT EXISTS (SELECT 1 FROM messages WHERE session_id = $id)
+                        AND EXISTS (
+                            SELECT 1 FROM state_meta
+                            WHERE key = 'gateway.local_policy.v1:' || $id
+                        );
                     """;
-                insertSession.Parameters.AddWithValue("$id", sessionId);
-                insertSession.Parameters.AddWithValue("$userId", options.ChatUserId);
-                insertSession.Parameters.AddWithValue("$sessionKey", $"agent:main:local:dm:{sessionId}");
-                insertSession.Parameters.AddWithValue("$chatId", sessionId);
-                insertSession.Parameters.AddWithValue("$originJson", originJson);
-                insertSession.Parameters.AddWithValue("$startedAt", now);
-                insertSession.Parameters.AddWithValue("$cwd", options.Workspace);
-                insertSession.Parameters.AddWithValue("$title", title);
-                insertSession.Parameters.AddWithValue("$lastActivityAt", now + 0.02);
-                insertSession.ExecuteNonQuery();
+                updateSession.Parameters.AddWithValue("$id", sessionId);
+                updateSession.Parameters.AddWithValue("$title", title);
+                updateSession.Parameters.AddWithValue("$lastActivityAt", now + 0.02);
+                if (updateSession.ExecuteNonQuery() != 1)
+                    throw new InvalidOperationException("Native notification session is missing, unbound, or not empty.");
             }
 
             InsertMessage(conn, tx, sessionId, "user", userNotice, now, finishReason: null);
@@ -151,7 +149,8 @@ public sealed partial class HermesWebUiNotifier(TriggerOptions options, ILogger<
         }
         catch (Exception ex)
         {
-            logger?.LogWarning("Could not post Web UI chat notification: {Error}", ex.Message);
+            logger?.LogWarning("Could not post Web UI chat notification session={SessionId}: {Error}",
+                sessionId, ex.Message);
             return null;
         }
     }

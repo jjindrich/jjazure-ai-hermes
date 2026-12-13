@@ -167,6 +167,64 @@ public sealed class EmailTriggerTests : IDisposable
     }
 
     [Fact]
+    public void ProcessSingleEmail_PartialBillingResultIsRetained()
+    {
+        var notifier = new FakeNotifier();
+        var processor = new EmailProcessor(
+            _options, notifier,
+            invokeHermes: _ => new HermesRunResult(0,
+                "STATUS: ELECTRICITY_BILLING\nExcel update failed.\n— JJai", ""));
+
+        var result = processor.ProcessSingleEmail(ParseJson(new { Id = "partial-billing", Subject = "Invoice" }));
+
+        Assert.Equal("electricity_billing", result.Status);
+        Assert.Single(notifier.Calls);
+        Assert.Single(Directory.GetFiles(_options.InboxDir, "analysis.md", SearchOption.AllDirectories));
+    }
+
+    [Fact]
+    public void ProcessSingleEmail_UsesOnlyLeadingStatus()
+    {
+        var notifier = new FakeNotifier();
+        var processor = new EmailProcessor(
+            _options, notifier,
+            invokeHermes: _ => new HermesRunResult(0,
+                "STATUS: IGNORED\nNo invoices. Not STATUS: ELECTRICITY_BILLING.\n— JJai", ""));
+
+        var result = processor.ProcessSingleEmail(ParseJson(new { Id = "ignored-with-quoted-status" }));
+
+        Assert.Equal("ignored", result.Status);
+        Assert.Empty(notifier.Calls);
+    }
+
+    [Theory]
+    [InlineData("Excel failed; STATUS: IGNORED")]
+    [InlineData("Missing status")]
+    [InlineData("")]
+    public void ProcessSingleEmail_InvalidStatusDoesNotMarkProcessedOrDeletePdfs(string output)
+    {
+        var notifier = new FakeNotifier();
+        var processor = new EmailProcessor(
+            _options, notifier, invokeHermes: _ => new HermesRunResult(0, output, ""));
+        var msg = ParseJson(new
+        {
+            Id = "invalid-status",
+            Attachments = new[]
+            {
+                new { Name = "invoice.pdf", ContentType = "application/pdf", ContentBytes = MinimalPdfBase64() },
+            },
+        });
+
+        var result = processor.ProcessSingleEmail(msg);
+
+        Assert.Equal("error", result.Status);
+        Assert.Equal("invalid_hermes_status", result.Error);
+        Assert.Empty(processor.LoadProcessedIds());
+        Assert.Empty(notifier.Calls);
+        Assert.Single(Directory.GetFiles(_options.InboxDir, "*.pdf", SearchOption.AllDirectories));
+    }
+
+    [Fact]
     public void ChatTitleAndStatusLine_FormatsPeriodAndSubject()
     {
         Assert.Equal(
@@ -184,8 +242,7 @@ public sealed class EmailTriggerTests : IDisposable
             HermesWebUiNotifier.BuildChatTitle("Fw: Re: Vyúčtování ČEZ", "STATUS: ELECTRICITY_BILLING\nBez data"));
     }
 
-    [Fact]
-    public void HermesWebUiNotifier_InsertsUnreadLocalSessionIntoSqlite()
+    private void SetupNotificationDatabase()
     {
         using (var setup = new SqliteConnection($"Data Source={_options.StateDbPath}"))
         {
@@ -204,7 +261,7 @@ public sealed class EmailTriggerTests : IDisposable
                     started_at REAL NOT NULL,
                     message_count INTEGER DEFAULT 0,
                     cwd TEXT,
-                    title TEXT,
+                    title TEXT UNIQUE,
                     title_source TEXT,
                     last_activity_at REAL,
                     profile_name TEXT,
@@ -218,11 +275,43 @@ public sealed class EmailTriggerTests : IDisposable
                     timestamp REAL NOT NULL,
                     finish_reason TEXT
                 );
+                CREATE TABLE state_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
                 """;
             cmd.ExecuteNonQuery();
         }
 
-        var notifier = new HermesWebUiNotifier(_options);
+    }
+
+    private string CreateNativeNotificationSession(bool withReceipt = true)
+    {
+        var id = "local-" + Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N");
+        using var conn = new SqliteConnection($"Data Source={_options.StateDbPath}");
+        conn.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            INSERT INTO sessions (
+                id, source, created_source, user_id, session_key, chat_id, chat_type,
+                origin_json, started_at, message_count, cwd, title, profile_name, last_read_at
+            ) VALUES (
+                $id, 'cli', 'cli', 'native-owner', 'native-route:' || $id, $id, 'dm',
+                '{"native":true}', 1.0, 0, 'native-workspace', 'Native title', 'native-profile', 123.0
+            );
+            """;
+        cmd.Parameters.AddWithValue("$id", id);
+        cmd.ExecuteNonQuery();
+        if (withReceipt)
+        {
+            cmd.CommandText = "INSERT INTO state_meta VALUES ('gateway.local_policy.v1:' || $id, '{\"native\":true}')";
+            cmd.ExecuteNonQuery();
+        }
+        return id;
+    }
+
+    [Fact]
+    public void HermesWebUiNotifier_UsesNativeSessionAndPreservesItsIdentity()
+    {
+        SetupNotificationDatabase();
+        var notifier = new HermesWebUiNotifier(_options, createSession: () => CreateNativeNotificationSession());
         var sid = notifier.Notify(
             sender: "fakturace@ppas.cz",
             subject: "Fw: Vyúčtování",
@@ -241,7 +330,7 @@ public sealed class EmailTriggerTests : IDisposable
             q.Parameters.AddWithValue("$id", sid);
             using var r = q.ExecuteReader();
             Assert.True(r.Read());
-            Assert.Equal("local", r.GetString(0));
+            Assert.Equal("cli", r.GetString(0));
             Assert.Equal("⚡ Faktura elektřina: 01.11.2026 – 30.11.2026", r.GetString(1));
             Assert.Equal(0.0, r.GetDouble(2));
             Assert.True(r.GetDouble(3) > r.GetDouble(2));
@@ -265,8 +354,85 @@ public sealed class EmailTriggerTests : IDisposable
             Assert.Equal("stop", r.GetString(2));
         }
 
+        using (var q = verify.CreateCommand())
+        {
+            q.CommandText = """
+                SELECT user_id, session_key, chat_id, origin_json, created_source, cwd, profile_name
+                FROM sessions WHERE id = $id
+                """;
+            q.Parameters.AddWithValue("$id", sid);
+            using var r = q.ExecuteReader();
+            Assert.True(r.Read());
+            Assert.Equal("native-owner", r.GetString(0));
+            Assert.Equal("native-route:" + sid, r.GetString(1));
+            Assert.Equal(sid, r.GetString(2));
+            Assert.Equal("{\"native\":true}", r.GetString(3));
+            Assert.Equal("cli", r.GetString(4));
+            Assert.Equal("native-workspace", r.GetString(5));
+            Assert.Equal("native-profile", r.GetString(6));
+        }
+
+        for (var suffix = 2; suffix <= 3; suffix++)
+        {
+            var nextId = notifier.Notify(
+                "fakturace@ppas.cz", "Fw: Vyúčtování", "2026-12-13T14:00:00Z", [],
+                "STATUS: ELECTRICITY_BILLING\nObdobí: 01.11.2026 – 30.11.2026\n— JJai");
+            Assert.NotNull(nextId);
+            Assert.NotEqual(sid, nextId);
+            using var q = verify.CreateCommand();
+            q.CommandText = "SELECT title, last_read_at, message_count FROM sessions WHERE id = $id";
+            q.Parameters.AddWithValue("$id", nextId);
+            using var r = q.ExecuteReader();
+            Assert.True(r.Read());
+            Assert.Equal($"⚡ Faktura elektřina: 01.11.2026 – 30.11.2026 ({suffix})", r.GetString(0));
+            Assert.Equal(0.0, r.GetDouble(1));
+            Assert.Equal(2, r.GetInt32(2));
+        }
+
         // Release SQLite file lock before Dispose().
         SqliteConnection.ClearAllPools();
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public void HermesWebUiNotifier_RejectsUnboundOrNonemptySession(bool withReceipt, bool hasMessage)
+    {
+        SetupNotificationDatabase();
+        var id = CreateNativeNotificationSession(withReceipt);
+        using var conn = new SqliteConnection($"Data Source={_options.StateDbPath}");
+        conn.Open();
+        using var cmd = conn.CreateCommand();
+        if (hasMessage)
+        {
+            cmd.CommandText = "INSERT INTO messages (session_id, role, content, timestamp) VALUES ($id, 'user', 'Keep me', 1)";
+            cmd.Parameters.AddWithValue("$id", id);
+            cmd.ExecuteNonQuery();
+        }
+        var notifier = new HermesWebUiNotifier(_options, createSession: () => id);
+
+        Assert.Null(notifier.Notify("", "Invoice", "", [], "STATUS: ELECTRICITY_BILLING\nAnalysis"));
+
+        cmd.CommandText = "SELECT title FROM sessions";
+        Assert.Equal("Native title", cmd.ExecuteScalar());
+        cmd.CommandText = "SELECT COUNT(*) FROM messages";
+        Assert.Equal(hasMessage ? 1L : 0L, cmd.ExecuteScalar());
+    }
+
+    [Fact]
+    public void HermesWebUiNotifier_GatewayFailureDoesNotFabricateSession()
+    {
+        SetupNotificationDatabase();
+        var notifier = new HermesWebUiNotifier(_options,
+            createSession: () => throw new InvalidOperationException("storage_unavailable"));
+
+        Assert.Null(notifier.Notify("", "Invoice", "", [], "STATUS: ELECTRICITY_BILLING\nAnalysis"));
+
+        using var conn = new SqliteConnection($"Data Source={_options.StateDbPath}");
+        conn.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT COUNT(*) FROM sessions";
+        Assert.Equal(0L, cmd.ExecuteScalar());
     }
 
     [Fact]

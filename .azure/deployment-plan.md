@@ -2,6 +2,143 @@
 
 > **Status:** Deployed
 
+## Native Web UI notification session repair (2026-12-13)
+
+- **Approved target:** Same existing sandbox and subscription as the PPAS
+  deployment below; no infrastructure, RBAC, network, gateway or invoice changes.
+- **Cause:** Both JJai notification sessions have synthetic `source=local`
+  rows but no `gateway.local_policy.v1:<id>` receipt. The actual native
+  `session.resume` RPC refuses them with `storage_unavailable`.
+- **Fix:** Receiver calls native Hermes `session.create` through the installed
+  same-user Python client, then atomically writes only the unread title and
+  messages. Native identity/routing/policy remain gateway-owned.
+- **Repair:** SQLite online backup, exact-ID metadata normalization of the two
+  unbound JJai notifications, and native legacy adoption. Preserve IDs, titles,
+  messages and read state. Never delete user sessions.
+- **Deployment:** Immutable single-file receiver; back up existing binary and
+  restart only its verified idle PID. No gateway restart or invoice replay.
+
+### Section 7: Validation Proof — native notification sessions
+
+All validation checks pass:
+- [x] Core CLI/auth: approved existing target remains reachable through ACA CLI.
+  Build/validate/what-if N/A: no ARM/IaC changes or resource provisioning.
+- [x] Docker Build N/A: no image changes; existing installed Hermes runtime.
+- [x] Azure Policy / static RBAC N/A: no resource configuration or roles changed.
+- `dotnet test trigger.tests\JJai.EmailTrigger.Tests.csproj --nologo
+  --no-restore`: 19/19 passed on 2026-12-13. Covers native-session reuse,
+  metadata preservation, missing receipt/nonempty-session rejection, no SQL
+  fallback on gateway refusal, unread state, messages, and unique titles.
+- Linux self-contained integration harness built against the actual receiver
+  project to exercise its notifier against the running native gateway.
+- Python native client import from the receiver workspace and Hermes virtualenv
+  verified; no new runtime packages. .NET receiver / existing Python Hermes,
+  not a Node.js app. ARM/image/policy/RBAC checks are N/A for this binary-only fix.
+- Actual C# notifier + native gateway smoke passed. Created a receipt-backed
+  CLI session, preserved its native `source=cli` metadata, stored two unread
+  messages, resumed through native `session.resume` (both messages returned),
+  and deleted only that synthetic fixture through `session.mutate/delete`.
+  Verified fixture, messages and receipt removed; no user session deleted.
+- `dotnet publish trigger\JJai.EmailTrigger.csproj -c Release -r linux-x64
+  --self-contained true -p:PublishSingleFile=true
+  -p:IncludeNativeLibrariesForSelfExtract=true --no-restore` succeeded.
+  Final receiver SHA-256:
+  `000d191d9133ef7fcd9352ffbd6d5e35e746e9cb0cd4a1ebf2d0fa72c5af6a54`.
+- `git diff --check` passed. Native bridge uses isolated `python -I`, structured
+  stdin and bounded timeouts. Integration harness uses invariant globalization
+  like the production receiver; no ICU/package installation required.
+- First large test upload timed out with no remote file created. Four
+  hash-checked chunks transferred successfully. The initial native smoke
+  exposed the runtime's actual `source=cli` label; corrected the guard and
+  fixture, reran all 19 tests and the full native smoke successfully.
+
+### Section 8: Deployment Proof — native notification sessions
+
+- Installed the hash-verified immutable receiver atomically, backed up the
+  original in `/opt/jjai/backups/native-notification-sessions-20261213`.
+  Stopped only verified idle receiver PID 20692; new hermes-owned PID 22877
+  runs the expected SHA-256 above. No gateway restart.
+- Created an online SQLite backup before repair:
+  `/opt/data/backups/jjai-notification-session-repair-1797175358557265207/state.db`.
+- Normalized and natively adopted exactly these two JJai notifications:
+  `local-69f0445198932ebc63ab40f1345759963ca3500041274d27075ea978f5ffff98`
+  and `local-760c4dd6699e2fd956c8a76141ca7f4e6e61c009b084bff7937bd58aa5044ef0`.
+  Both now have native creation receipts and both reopened successfully
+  twice through fresh native clients, returning their two original messages.
+- All message columns hashed identically before/after repair. Preserved IDs,
+  titles, timestamps, message counts, read state, workspace, profile, visibility,
+  archived state and pinned state. No user conversation was deleted.
+- Receiver `/health` is `ok`; an empty `value` batch returns `accepted=0`.
+  A synthetic empty-object request was classified `ignored` without notification.
+  Receiver is idle. Local and public gateway `/api/status` both return `overall=ok`.
+- Native create/notification/resume/delete smoke passed on synthetic fixtures
+  only. Removed synthetic sessions and temporary remote binaries/scripts/chunks;
+  retained production receiver, immutable local artifact and database/binary backups.
+- UI: https://c67a82bf-c4e4-41b1-8fba-ccf3af1841c6--9120.swedencentral.adcproxy.io
+
+## PPAS electricity skill and receiver fixes (2026-12-13)
+
+- **Source baseline:** `git fetch origin --prune` and `git pull --ff-only
+  origin main` completed; main is current at
+  `241bee72f8713ec2c61002a66f7d013476cb2b78`. Reapplied all requested changes.
+- **Approved target:** Existing sandbox
+  `c67a82bf-c4e4-41b1-8fba-ccf3af1841c6`, group `jjsandbox-gr1`,
+  `rg-jjsandbox`, subscription `80214fc0-7aff-43b6-bbff-cf81a36cbb10`,
+  `swedencentral`.
+- **Recipe:** In-place ACA CLI file update: electricity-billing v3.0.1,
+  SOUL.md, and self-contained linux-x64 receiver. Back up existing files,
+  verify staged hashes, restart only the verified receiver PID. Do not
+  modify infrastructure, RBAC, network, gateway, or trigger configuration.
+- **Behavior:** PPAS consumption/feed-in invoices only; exact workbook
+  `Test/Elektrina/Elektrina spotreba.xlsx`, sheet `Elektro spotreba`;
+  monthly row upserts, selective PDF archival, month-over-month comparison,
+  partial-result classification, validated status lines, unique chat titles.
+- **Scope exclusions:** No invoice replay or OneDrive writes during deployment.
+
+### Section 7: Validation Proof — PPAS fixes
+
+All validation checks pass:
+- [x] Core CLI / authentication: same approved existing Azure target. Direct
+  OneDrive download and `xlsx_read.py --sheets` / `--json --sheet
+  "Elektro spotreba"` confirmed the workbook, title A6, headers A7:G7, and
+  monthly range from row 8. The active sheet is a different worksheet.
+- [x] `dotnet test trigger.tests\JJai.EmailTrigger.Tests.csproj --nologo
+  --no-restore`: 16/16 passed on 2026-12-13. Covers leading status, partial
+  billing results, invalid status retention, and repeated notification titles.
+- [x] `dotnet publish trigger\JJai.EmailTrigger.csproj -c Release -r linux-x64
+  --self-contained true -p:PublishSingleFile=true
+  -p:IncludeNativeLibrariesForSelfExtract=true --no-restore`: succeeded;
+  artifacts staged in session `files/trigger-v301-refreshed`.
+- [x] `git diff --check` passed.
+- [x] Docker / Node.js build: not applicable (no image/runtime changes).
+- [x] ARM build/validate/what-if, policy and static RBAC checks: not applicable
+  to this file/binary-only update; no infrastructure or role changes.
+- Immutable artifact SHA-256: SKILL.md
+  `259b06f5172e5e2462c49120acbb1980239c29a70fc4b1b1da4eed22d6f60756`;
+  SOUL.md `6e77361380d3f26aaacbcac34af7e1a104396e0496653bb4a58fa5e559439699`;
+  receiver `64cf45ddc36379f83888a1e0d7a960af15ed29c7e02e606dba8127c340bf0d6b`.
+- Live receiver health returned `status=ok`; verified PID 17578 is exactly
+  `/opt/jjai/jjai-email-trigger serve` with no child Hermes run in progress.
+
+### Section 8: Deployment Proof — PPAS fixes
+
+- Deployed all three immutable artifacts using `aca sandbox fs cp`; SHA-256
+  verification passed before installation. Installed SKILL.md in `/opt/jjai`,
+  `/opt/hermes`, and persistent `/opt/data` skill directories; installed SOUL.md
+  in `/opt/hermes/docker` and `/opt/data`. All installed hashes match sources.
+- Backups retained in `/opt/jjai/backups/electricity-20261213-v301-refreshed`.
+  Gracefully stopped verified receiver PID 17578 only; installed the new
+  binary atomically and started PID 20692 as user `hermes`. No gateway restart.
+- `/proc/20692/exe` hash matches the published receiver. `/health` returns
+  `status=ok`; an empty `POST /trigger` returns `accepted=0`; gateway
+  `/api/status` returns `overall=ok` with one connected platform.
+- Read-only download through the deployed CLI and explicit
+  `xlsx_read.py --json --sheet "Elektro spotreba"` succeeded against the exact
+  workbook path. No invoice replay or OneDrive writes performed.
+- Removed remote staged files and the temporary verification workbook.
+  Final local source hashes still match the deployed artifacts.
+- UI: https://c67a82bf-c4e4-41b1-8fba-ccf3af1841c6--9120.swedencentral.adcproxy.io
+
 ## General Personal OneDrive MCP connector & Hermes built-in simplification revision
 
 > **Revision status:** Deployed & live-verified (`2026-04-20` UTC) — generalized OneDrive MCP connector (`jjai-onedrive` v3.0.0) deployed to `jjai-pdf-upload` (`jjai-pdf-upload--0000004`, `https://jjai-pdf-upload.blackhill-c2fba916.germanywestcentral.azurecontainerapps.io`) and simplified Hermes sandbox deployed to `c67a82bf-c4e4-41b1-8fba-ccf3af1841c6` (`https://c67a82bf-c4e4-41b1-8fba-ccf3af1841c6--9120.swedencentral.adcproxy.io`).

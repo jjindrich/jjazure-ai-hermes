@@ -262,7 +262,7 @@ Hermes cron nemůže probudit sandbox uspaný přes `Memory` auto-sleep):
 | Trigger | `outlook-new-email` (`OnNewEmailV2`, `Inbox`, `includeAttachments=true`) | Kontroluje schránku každých 60 minut a posílá `@triggerBody()` na port `9121` |
 | Port `9121` | `scripts/setup-outlook-trigger.ps1` | Druhý `OnDemand` port zabezpečený výhradně přes Entra ID (`anonymous: false`) jen pro Managed Identity Connector Namespace |
 | Receiver v sandboxu | `trigger/` → `/opt/jjai/jjai-email-trigger` (tenká C# .NET 10 single-file binárka) | Deduplikuje zprávy (`.processed.json`), ukládá ověřené PDF přílohy (`%PDF-`, ≤ 4 MiB) do `/opt/data/workspace/inbox/<run>/`, ohraničuje nedůvěryhodný obsah proti prompt-injection, spouští Hermes se skillem `electricity-billing` a zakládá nepřečtené chaty v Hermes Web UI (`/opt/data/state.db`) |
-| Skill JJai | `hermes/skills/electricity-billing/SKILL.md` | Pomocí vestavěných Hermes skills `pdf` (`pypdf`) a `microsoft-office` (`openpyxl`) analyzuje e-maily o fakturaci elektřiny, archivuje PDF přílohy přes `jjai-onedrive upload` a doplní vytěžená data (časové období, částka, spotřeba v kWh) do `faktury-elektrina.xlsx` s podpisem `— JJai` |
+| Skill JJai | `hermes/skills/electricity-billing/SKILL.md` | Zpracuje pouze faktury Pražské plynárenské za spotřebu a přetoky elektřiny, archivuje pouze jejich PDF do `Test/Elektrina`, doplní příslušný měsíc v `Test/Elektrina/Elektrina spotreba.xlsx` na listu `Elektro spotreba` a porovná cenu spotřeby s předchozím měsícem. Chyba zápisu nemění klasifikaci faktury; výsledek podepíše `— JJai`. |
 
 Nasazení do existujícího sandboxu:
 
@@ -275,9 +275,14 @@ Skript `setup-outlook-trigger.ps1` při prvním běhu vypíše jednorázový OAu
 odkaz pro přihlášení k osobnímu účtu Outlook.com a počká na stav `Connected`.
 Výsledné analýzy faktur se ukládají do `/opt/data/workspace/inbox/<run>/analysis.md`,
 souhrnně do `/opt/data/workspace/inbox/electricity-billing-log.md` a pro každou
-zpracovanou fakturu za elektřinu `jjai-email-trigger` navíc přímo přes
-`Microsoft.Data.Sqlite` do databáze Hermesu (`/opt/data/state.db`) založí nový
+zpracovanou fakturu za elektřinu `jjai-email-trigger` navíc přes nativního klienta
+Hermesu (`hermes_cli.gateway_client`, Python z jeho existujícího virtualenvu)
+a `session.create` založí nový
 **nepřečtený** chat v JJai Web UI (`⚡ Faktura elektřina: <období>`), takže se
 hlášení včetně odkazů na PDF i Excel okamžitě zobrazí nahoře v levém panelu
-konverzací.
+konverzací. Gateway vytvoří identitu, routování i trvalý creation receipt;
+receiver poté přes `Microsoft.Data.Sqlite` atomicky uloží titulek a obě zprávy
+do `/opt/data/state.db`, aniž by přepisoval nativní metadata session.
+Samotný SQL záznam `source='local'` nestačí: bez receipt nelze chat otevřít
+ani smazat.
 
