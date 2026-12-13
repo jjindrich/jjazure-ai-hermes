@@ -77,7 +77,7 @@ public sealed class EmailProcessor
           + $"--- Email body ---\n{EscapeFence(string.IsNullOrEmpty(bodyText) ? "(empty body)" : bodyText)}";
 
         var pdfHint = savedPdfs.Count > 0
-            ? "Use Hermes's built-in `pdf` skill (`pypdf`) via `terminal` to inspect the saved PDF attachment(s) when needed.\n\n"
+            ? "Use Hermes's built-in `pdf` skill script (`pdf_read.py --text`) via `terminal` to inspect the saved PDF attachment(s) when needed (never `python -c`).\n\n"
             : string.Empty;
 
         return "An automated personal Outlook.com email trigger woke JJai. "
