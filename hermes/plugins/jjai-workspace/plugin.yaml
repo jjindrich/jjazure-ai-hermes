@@ -8,3 +8,4 @@ provides_tools:
   - workspace_create_pdf
   - workspace_list_files
   - send_file_to_onedrive
+  - append_electricity_excel

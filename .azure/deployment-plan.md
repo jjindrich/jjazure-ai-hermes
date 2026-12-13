@@ -1,6 +1,270 @@
 # JJai deployment
 
-> **Status:** Deployed (workspace files revision, 2026-12-11)
+> **Status:** Deployed
+
+## Python to C# (.NET 10) refactoring revision
+
+> **Revision status:** Deployed & live-verified (`2026-12-12T21:48:00Z`) — approved Variant A (maximum C#) + removed obsolete Python files (`hermes/email_trigger.py`, `tests/test_email_trigger.py`) + deployed to sandbox `c67a82bf-c4e4-41b1-8fba-ccf3af1841c6` (`https://c67a82bf-c4e4-41b1-8fba-ccf3af1841c6--9120.swedencentral.adcproxy.io`). Verified `127.0.0.1:9121/health` (`jjai-email-trigger`), `127.0.0.1:9120/api/status` + public HTTPS `overall: ok`, C# MCP connector probe (`jjai-pdf: jjai-pdf-upload`), C# Czech PDF generation (`PDFsharp-MigraDoc`) & ICU-free folder alias normalization (`Elektřina` → `elektrina`), and Hermes thin plugin loader shim (`jjai-workspace`).
+
+### 1. Mode & Azure Context
+- **Mode:** MODIFY existing sandbox deployment in place (`scripts/deploy.ps1 -SandboxId c67a82bf-c4e4-41b1-8fba-ccf3af1841c6` — no Azure ARM/Bicep infrastructure changes, `jjai-pdf-upload` backend is already .NET 10 C#).
+- **Subscription / RG / Region:** `80214fc0-7aff-43b6-bbff-cf81a36cbb10` / `rg-jjsandbox` / `swedencentral`
+- **Recipe:** Existing resource-group Bicep (`scripts/main.bicep`, `scripts/email-trigger.bicep` unchanged) + multi-stage `hermes/Dockerfile` (`mcr.microsoft.com/dotnet/sdk:10.0` → Hermes base image) + in-place `scripts/deploy.ps1` (`dotnet publish -c Release -r linux-x64 --self-contained true`).
+
+### 2. Target Architecture
+- **Replace `hermes/email_trigger.py` + `tests/test_email_trigger.py`** with **`trigger/JJai.EmailTrigger.csproj` (.NET 10 C#)** + **`trigger.tests/JJai.EmailTrigger.Tests.csproj` (xUnit)**:
+  - ASP.NET Core Minimal API on `0.0.0.0:9121` (`GET /health`, `POST /trigger`, `POST /`).
+  - Message extraction (`value` batch, single object, wrapped payload), SHA-256 deduplication (`.processed.json` + in-flight `HashSet`), `SemaphoreSlim` serialized processing.
+  - HTML-to-text sanitization, PDF attachment validation (`%PDF-`, ≤ 4 MiB, filename sanitization), PDF text extraction via `UglyToad.PdfPig`.
+  - `<untrusted_email_data>` prompt fencing and non-interactive `hermes chat -Q --oneshot -s electricity-billing` invocation via `System.Diagnostics.Process`.
+  - Direct SQLite notification writer via `Microsoft.Data.Sqlite` inserting unread `source='local'` Web UI chat sessions (`last_read_at=0.0`, `user` + `assistant` messages) into `/opt/data/state.db` (relying on Hermes's SQLite FTS5/display-order/revision triggers).
+  - Subcommand `sync-config` (using `YamlDotNet`) replacing the inline Python block in `hermes/start.sh`.
+- **Hermes plugin `hermes/plugins/jjai-workspace/__init__.py`**:
+  - Hermes Agent is a Python runtime whose plugin loader strictly requires a Python `register(ctx)` entrypoint + `ctx.call_mcp("jjai_pdf", ...)`.
+  - Pending user choice: either (A) move PDF generation & workspace file logic into C# subcommands and shrink `__init__.py` to a minimal ~65-line Python shim, or (B) keep the internal Hermes plugin as-is while removing all standalone Python (`email_trigger.py`, `test_email_trigger.py`, `start.sh` inline Python).
+- **Cleanup**: Delete `hermes/email_trigger.py` and `tests/test_email_trigger.py`, update `hermes/Dockerfile`, `hermes/start.sh`, `scripts/deploy.ps1`, and `README.md`.
+
+### Section 7: Validation Proof (Python to C# refactoring revision)
+- **Validation Steps (All validation checks pass):**
+  - [x] `dotnet test trigger.tests\JJai.EmailTrigger.Tests.csproj --nologo` → **12/12 passed**, 0 warnings (`2026-12-12T21:40:53Z`).
+  - [x] `dotnet test connectors.tests\JJai.PdfUpload.Tests.csproj --nologo` → **25/25 passed**, 0 warnings (`2026-12-12T21:40:53Z`).
+  - [x] `dotnet publish trigger\JJai.EmailTrigger.csproj -c Release -r linux-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true` → `jjai-email-trigger` (`52.9 MiB` compressed single-file Linux x64 binary, 0 warnings, `2026-12-12T21:40:53Z`).
+  - [x] `az bicep build --file scripts\main.bicep --stdout` & `az bicep build --file scripts\email-trigger.bicep --stdout` → **OK** (no ARM/RBAC changes in this revision, `2026-12-12T21:40:53Z`).
+  - [x] PowerShell AST parse of `scripts\deploy.ps1` → **OK** (`2026-12-12T21:40:53Z`).
+  - [x] Repository Python inventory → only required Hermes plugin adapter `hermes/plugins/jjai-workspace/__init__.py` remains; `hermes/email_trigger.py` and `tests/test_email_trigger.py` removed.
+  - [x] Node.js runtime check → N/A (no Node.js components in this repository; pure `.NET 10` C# + Hermes container).
+  - [x] RBAC role verification → No RBAC/Bicep role assignment changes in this in-place sandbox update; existing group system identity + Connector Namespace `Container Apps SandboxGroup Data Owner` remain unchanged.
+
+---
+
+## Web UI chat notification revision
+
+> **Revision status:** Deployed & live-verified (`2026-12-12T22:18:00Z`) — approved mode `new_chat_per_invoice`, `notify_today_invoice=false`, `pin_chat=false`. Deployed to sandbox `c67a82bf-c4e4-41b1-8fba-ccf3af1841c6`, verified `http://127.0.0.1:9121/health`, verified creating an unread `source="local"` session (`message_count=2`, `STATUS:` stripped) via Hermes `persistence_assembly`, and deleted the synthetic test session cleanly.
+
+### 1. Mode & Azure Context
+- **Mode:** MODIFY existing sandbox deployment in place (`scripts/deploy.ps1 -SandboxId c67a82bf-c4e4-41b1-8fba-ccf3af1841c6` — no Azure ARM/Bicep infrastructure changes, no backend changes).
+- **Subscription / RG / Region:** `80214fc0-7aff-43b6-bbff-cf81a36cbb10` / `rg-jjsandbox` / `swedencentral`
+- **Recipe:** Existing resource-group Bicep (`scripts/main.bicep` unchanged) + in-place PowerShell sandbox deploy (`scripts/deploy.ps1`).
+
+### 2. Target Architecture
+- **`hermes/email_trigger.py`**:
+  - Keep background triage isolated in `--oneshot` (so non-billing emails and noisy `<untrusted_email_data>` prompts never pollute the user's Web UI chats).
+  - When `STATUS: ELECTRICITY_BILLING`, call a new `notify_webui_chat(...)` helper backed by Hermes's official storage interface (`persistence_assembly.open_persistence(profile_scope(home=HERMES_HOME))`):
+    - Creates or reuses the chosen `source="local"` Web UI session (`cwd="/opt/data/workspace"`, `user_id="uid:10000"`, `chat_type="dm"`).
+    - Appends an assistant message containing the clean Czech JJai invoice summary (period, amount, kWh consumption, OneDrive PDF & Excel links, `— JJai` signature) — stripping the internal `STATUS: ELECTRICITY_BILLING` prefix.
+    - Updates `touch_activity(...)` and calls `set_read(session_id, read=False)` so the chat jumps to the top of the Web UI sidebar with an unread indicator (automatically cleared when opened).
+    - Fails soft (logs warning, never breaks email processing if the DB is momentarily unavailable).
+- **`tests/test_email_trigger.py`** & **`README.md`**:
+  - Add unit tests covering chat notification posting, session reuse/creation, `STATUS:` stripping, and ignored-email silence.
+  - Document the Web UI chat notification behavior in `README.md`.
+
+### Section 7: Validation Proof (Web UI chat notification revision)
+
+All validation checks pass (Web UI chat notification revision — validated `2026-12-12T22:13:21Z`):
+- [x] 1. Core Validation (CLI, auth, syntax & unit tests; Bicep templates unchanged in this revision)
+- [x] 2. Linting (optional) — `az bicep lint` on `scripts/main.bicep` and `scripts/email-trigger.bicep` (0 errors; only preview BCP081 warnings)
+- [x] 3. Azure Policy Validation — `0` policy assignments blocking `rg-jjsandbox`
+- [x] Node.js runtime check (all recipes) — N/A (Python 3 / Hermes venv only; no Node.js runtime)
+- [x] Static RBAC verification — unchanged (`scripts/main.bicep`, `scripts/email-trigger.bicep`, `scripts/pdf-upload.bicep` unmodified)
+
+| Check | Command | Result | Timestamp (UTC) |
+|---|---|---|---|
+| Azure CLI auth | `az account show --query '{sub:id,name:name}' -o json` | PASS (`80214fc0-7aff-43b6-bbff-cf81a36cbb10`) | `2026-12-12T22:13:21Z` |
+| Bicep lint | `az bicep lint --file scripts\main.bicep; az bicep lint --file scripts\email-trigger.bicep` | PASS (0 errors) | `2026-12-12T22:13:21Z` |
+| Azure Policy check | `az policy assignment list --subscription 80214fc0-7aff-43b6-bbff-cf81a36cbb10 -g rg-jjsandbox --disable-scope-strict-match -o json` | PASS (`POLICY_COUNT=0`) | `2026-12-12T22:13:40Z` |
+| Python compile & unit tests | `python -m py_compile hermes\email_trigger.py; python -m unittest discover -s tests -v` | PASS (`8/8` tests OK) | `2026-12-12T22:13:21Z` |
+| PowerShell AST check | `[System.Management.Automation.Language.Parser]::ParseFile('scripts\deploy.ps1', ...)` | PASS (`ALL_CHECKS_OK`) | `2026-12-12T22:13:21Z` |
+| Static RBAC check | Review of unchanged Bicep RBAC assignments (`AcrPull`, `Key Vault Secrets Officer`, `Container Apps SandboxGroup Data Owner`) | PASS | `2026-12-12T22:13:21Z` |
+
+---
+
+## Electricity invoice Excel export to OneDrive revision
+
+> **Revision status:** Deployed & verified live (`2026-12-12T20:58:00Z`) — `jjai-pdf-upload` rebuilt & deployed (`append_electricity_excel` verified on `jjai-pdf` MCP gateway), sandbox `c67a82bf-c4e4-41b1-8fba-ccf3af1841c6` updated in place (`jjai-workspace`, `electricity-billing` skill v1.1.0, `SOUL.md`), today's real Pražská plynárenská invoice (`1126560220`, `01.11.2026 - 30.11.2026`, `4 900,80 Kč`, `1 232 kWh`) backfilled via JJai into `faktury-elektrina.xlsx` (`https://onedrive.live.com/personal/19761c5a951293fa/_layouts/15/doc.aspx?resid=4a044acd-28f5-4fdf-91ee-8c97f41f275e&cid=19761c5a951293fa`), and second call verified reading existing `.xlsx` from personal OneDrive (`alreadyRecorded: true`, `totalRows: 1`).
+
+### 1. Mode & Azure Context
+- **Mode:** MODIFY existing deployment (in-place container image update of
+  `jjai-pdf-upload` in `rg-jjsandbox` / `germanywestcentral` via
+  `scripts/deploy-pdf-upload.ps1`, plus in-place plugin/skill/SOUL update on
+  sandbox `c67a82bf-c4e4-41b1-8fba-ccf3af1841c6` via `scripts/deploy.ps1`).
+- **Subscription:** `80214fc0-7aff-43b6-bbff-cf81a36cbb10` (JJAzDev Internal1)
+- **Resource Group / Regions:** `rg-jjsandbox` (`swedencentral` sandbox + ACR/KV;
+  `germanywestcentral` ACA Consumption `jjai-pdf-upload`)
+- **Existing OAuth Scope:** Personal OneDrive refresh token already holds
+  `https://graph.microsoft.com/Files.ReadWrite offline_access` — no new OAuth
+  consent needed.
+- **Recipe:** Bicep (`scripts/pdf-upload.bicep` via
+  `scripts/deploy-pdf-upload.ps1`) + PowerShell in-place sandbox deploy
+  (`scripts/deploy.ps1`).
+
+### 2. Target Architecture
+1. **MCP Backend (`connectors/ExcelAppender.cs`, `connectors/PdfTools.cs`,
+   `connectors/UploadPdf.cs`, `connectors/JJai.PdfUpload.csproj`)**:
+   - Add `ClosedXML` package (explicit column widths, no system font
+     dependency).
+   - Add MCP tool `append_electricity_excel` (and REST endpoint
+     `POST /api/appendElectricityExcel` behind the same `X-JJai-Upload-Key`
+     auth):
+     - Strictly scoped to approved folder aliases (`elektrina`) and validated
+       `.xlsx` filenames (default `faktury-elektrina.xlsx`).
+     - Fetches existing `.xlsx` from personal OneDrive via Graph metadata
+       (`GET /me/drive/items/{folderId}:/{filename}`) + pre-authenticated
+       `@microsoft.graph.downloadUrl` (without sending Graph Bearer token on
+       download), or creates a fresh workbook with Czech headers (`Časové
+       období`, `Částka (Kč)`, `Spotřeba elektřiny (kWh)`, `Dodavatel`, `Číslo
+       faktury`, `Datum splatnosti`, `PDF soubor`, `Zpracováno`, `Zpracoval`).
+     - Appends a typed row (numeric `Částka (Kč)` with `#,##0.00`, numeric
+       `Spotřeba elektřiny (kWh)` with `#,##0.###`), sanitizes all text cells
+       against Excel formula injection (`=`, `+`, `-`, `@`, `\t`, `\r`),
+       deduplicates identical invoice entries, preserves existing user edits /
+       tables, and uploads via Graph simple PUT (`conflictBehavior=fail` for
+       new files with conflict retry; `conflictBehavior=replace` + `If-Match`
+       ETag for existing files with 412 retry).
+     - Signs workbook metadata (`Author`/`LastModifiedBy = JJai`) and OneDrive
+       description (`Uložil asistent JJai. — JJai`).
+2. **Hermes Plugin (`hermes/plugins/jjai-workspace/__init__.py`)**:
+   - Expose `append_electricity_excel` tool forwarding directly to MCP
+     `jjai_pdf/append_electricity_excel` with input validation.
+3. **Hermes Skill & Persona (`hermes/skills/electricity-billing/SKILL.md`,
+   `hermes/SOUL.md`)**:
+   - Explicitly extract **časové období**, **částka (Kč)**, and **spotřeba
+     elektřiny (kWh)** (converting MWh → kWh so units are consistent).
+   - Load `append_electricity_excel` via `tool_describe` and append the
+     extracted invoice row to `faktury-elektrina.xlsx` in OneDrive folder
+     `elektrina` (skipping non-invoice notices without amount/consumption, and
+     never inventing missing values).
+   - Include the Excel OneDrive `webUrl` and `— JJai` signature in the summary.
+4. **Tests & Docs (`connectors.tests/`, `tests/`, `README.md`)**:
+   - Unit tests for creating a new `.xlsx`, appending to an existing `.xlsx`,
+     ETag retry on 412, deduplication, formula-injection sanitization, and
+     invalid folder/filename rejection.
+
+### Section 7: Validation Proof (Electricity invoice Excel export revision)
+
+All validation checks pass (Electricity invoice Excel export revision, resource-group Bicep recipe — validated `2026-12-12T20:51:00Z`):
+
+- [x] 1. Core Validation (CLI, auth, build, validate, what-if) — `scripts/pdf-upload.bicep`
+- [x] 2. Linting (optional) — `az bicep lint --file scripts/pdf-upload.bicep` (0 errors, 0 warnings)
+- [x] 3. Azure Policy Validation — `0` policy assignments blocking `rg-jjsandbox`
+- [x] Node.js runtime check (all recipes) — N/A (.NET 10 + ClosedXML 0.105.1 + Python 3; no Node.js runtime used)
+- [x] Static RBAC verification — `scripts/pdf-upload.bicep` assigns `AcrPull` on ACR and `Key Vault Secrets Officer` on Key Vault to the UserAssigned MI (`principalType: ServicePrincipal`), unchanged by this revision
+
+| Check | Command | Result | Timestamp (UTC) |
+|---|---|---|---|
+| Bicep lint | `az bicep lint --file scripts\pdf-upload.bicep` | PASS (0 errors, 0 warnings) | `2026-12-12T20:51:00Z` |
+| ARM validate (`pdf-upload.bicep`) | `az deployment group validate --subscription 80214fc0-7aff-43b6-bbff-cf81a36cbb10 -g rg-jjsandbox --template-file scripts\pdf-upload.bicep --parameters @<current-params>` | `Succeeded` | `2026-12-12T20:51:00Z` |
+| ARM what-if (`pdf-upload.bicep`) | `az deployment group what-if --subscription 80214fc0-7aff-43b6-bbff-cf81a36cbb10 -g rg-jjsandbox --template-file scripts\pdf-upload.bicep --parameters @<current-params>` | `Succeeded` (`error: null`, 0 destructive changes) | `2026-12-12T20:51:00Z` |
+| Azure Policy check | `az policy assignment list --subscription 80214fc0-7aff-43b6-bbff-cf81a36cbb10 -g rg-jjsandbox --disable-scope-strict-match` | PASS (`0` policy assignments) | `2026-12-12T20:51:00Z` |
+| .NET Release build | `dotnet publish connectors\JJai.PdfUpload.csproj -c Release --nologo` | PASS (0 warnings, 0 errors) | `2026-12-12T20:51:00Z` |
+| .NET unit tests | `dotnet test connectors.tests --no-restore --nologo` | PASS (`25/25` tests OK in 6s, including `ExcelAppenderTests`) | `2026-12-12T20:50:00Z` |
+| Python compile & unit tests | `python -m py_compile hermes\plugins\jjai-workspace\__init__.py hermes\email_trigger.py; python -m unittest discover -s tests -v` | PASS (`6/6` tests OK) | `2026-12-12T20:47:17Z` |
+| PowerShell AST check | `[System.Management.Automation.Language.Parser]::ParseFile('scripts\deploy-pdf-upload.ps1', ...)` | PASS (`PS1 AST OK`) | `2026-12-12T20:50:00Z` |
+| Static RBAC check | Review of `scripts\pdf-upload.bicep` (`AcrPull` + `Key Vault Secrets Officer`, `principalType: ServicePrincipal`) | PASS (least-privilege, unchanged) | `2026-12-12T20:51:00Z` |
+
+---
+
+## Outlook.com email trigger & electricity billing revision
+
+> **Revision status:** Deployed & verified end-to-end — wake JJai sandbox on new
+> personal Outlook.com emails (`Inbox`, every 60 minutes,
+> `fetchOnlyWithAttachment=false`, existing curated skills preserved), analyze
+> electricity billing content in Czech, and upload PDF attachments to OneDrive
+> (`elektrina`) using the `electricity-billing` Hermes skill.
+
+### 1. Mode & Azure Context
+- **Mode:** MODIFY existing deployment (in-place update of sandbox
+  `c67a82bf-c4e4-41b1-8fba-ccf3af1841c6` — no sandbox recreation needed; keeps
+  UUID, Web UI URL, data, and existing `jjai-pdf` MCP connector).
+- **Subscription:** `80214fc0-7aff-43b6-bbff-cf81a36cbb10` (JJAzDev Internal1)
+- **Resource Group / Region:** `rg-jjsandbox` / `swedencentral`
+- **Sandbox Group:** `jjsandbox-gr1`
+- **Connector Namespace:** `jjsandbox-gr1-connectors-map-egg`
+  (`Microsoft.Web/connectorGateways@2026-05-01-preview`, SystemAssigned MI
+  `96a8e6ae-fb6f-481c-8b15-45524a379237`)
+- **Recipe:** Bicep (resource-group scope) + PowerShell data-plane scripts
+  (`scripts/email-trigger.bicep`, `scripts/setup-outlook-trigger.ps1`,
+  `scripts/deploy.ps1`).
+
+### 2. Target Architecture
+1. **Outlook.com Connection (`scripts/email-trigger.bicep`)**:
+   `Microsoft.Web/connectorGateways/connections@2026-05-01-preview` named
+   `outlook-personal` using managed connector `outlook` (personal Microsoft
+   account OAuth via `/consumers/oauth2/v2.0/authorize`, completed once by the
+   user via `listConsentLinks`).
+2. **RBAC (`scripts/email-trigger.bicep`)**:
+   Grant `Container Apps SandboxGroup Data Owner`
+   (`c24cf47c-5077-412d-a19c-45202126392c`) on `jjsandbox-gr1` to Connector
+   Namespace SystemAssigned MI (`96a8e6ae-fb6f-481c-8b15-45524a379237`).
+3. **Entra-Protected Wake Port `9121` (`scripts/setup-outlook-trigger.ps1` /
+   `scripts/deploy.ps1`)**:
+   Add a second `OnDemand` HTTP ingress port `9121` alongside existing port
+   `9120` via regional data-plane `PUT /ports`, restricted via Entra ID
+   (`anonymous: false`, `objectIds: [namespaceMI]`, `tenantIds: [tenantId]`).
+   Unauthenticated traffic is rejected at the edge without waking the sandbox.
+4. **Connector Namespace Trigger (`scripts/email-trigger.bicep`)**:
+   `Microsoft.Web/connectorGateways/triggerconfigs@2026-05-01-preview` using
+   `outlook` / `OnNewEmailV2` (`folderPath: 'Inbox'`,
+   `includeAttachments: true`, `fetchOnlyWithAttachment` configurable, default
+   `false`), posting `@triggerBody()` to
+   `https://<sandboxId>--9121.swedencentral.adcproxy.io/trigger` with
+   `ManagedServiceIdentity` auth (audience `https://auth.adcproxy.io/`).
+5. **In-Sandbox Trigger Receiver (`hermes/email_trigger.py`)**:
+   FastAPI/uvicorn service listening on `0.0.0.0:9121` (user `hermes`,
+   `HOME=/opt/data`), started by `hermes/start.sh` alongside Hermes gateway.
+   Deduplicates incoming messages in `/opt/data/workspace/inbox/.processed.json`,
+   validates and writes PDF attachments (`%PDF-`, `<= 4 MiB`) into
+   `/opt/data/workspace/inbox/<run_id>/`, extracts email body text + PDF text
+   (`pypdf`) with length caps, fences untrusted content against prompt
+   injection, and invokes Hermes non-interactively with the
+   `electricity-billing` skill.
+6. **Hermes Skill (`hermes/skills/electricity-billing/SKILL.md`) & Persona
+   (`hermes/SOUL.md`)**:
+   Classifies incoming emails; for electricity billing emails, produces a
+   structured Czech analysis and loads `send_file_to_onedrive` via
+   `tool_describe` to upload PDF attachment(s) from the workspace to OneDrive
+   alias `elektrina`, returning the link and signing `— JJai`. Standing owner
+   approval applies strictly to electricity-billing PDF attachments archived to
+   `elektrina` via the email trigger.
+
+### 3. Planned File Changes
+- **Create:** `scripts/email-trigger.bicep`, `scripts/setup-outlook-trigger.ps1`,
+  `hermes/email_trigger.py`, `hermes/skills/electricity-billing/SKILL.md`,
+  `tests/test_email_trigger.py`
+- **Modify:** `hermes/start.sh`, `hermes/Dockerfile`, `hermes/SOUL.md`,
+  `scripts/deploy.ps1`, `README.md`, `.azure/deployment-plan.md`
+- **Optional live cleanup (pending user confirmation):** remove obsolete
+  auto-curated skills `/opt/data/skills/productivity/onedrive-pdf-upload` and
+  `/opt/data/skills/productivity/cloud-file-upload` from the live sandbox.
+
+### 4. Execution & Validation Checklist
+- [x] User approves plan, Azure context, trigger options, and optional skill cleanup (`poll_interval_minutes=60`, `fetch_only_with_attachment=false`, `remove_stale_skills=false`)
+- [x] Phase 2: Generate Bicep, scripts, `email_trigger.py`, `electricity-billing` skill, and tests
+- [x] Local functional verification (`python -m unittest discover -s tests -v`: 6/6 PASS; `bash -n hermes/start.sh`: PASS; PowerShell AST on `deploy.ps1` & `setup-outlook-trigger.ps1`: 0 errors; `az bicep build` on `email-trigger.bicep` & `main.bicep`: PASS with preview BCP081 only)
+- [ ] Run `azure-validate` (`scripts/email-trigger.bicep` and `scripts/main.bicep`)
+- [ ] Run `azure-deploy` (deploy Bicep, update sandbox files & port `9121`, complete interactive Outlook.com OAuth consent, verify wake-up + invoice analysis + OneDrive upload)
+
+### Section 7: Validation Proof (Outlook.com email trigger revision)
+
+All validation checks pass (Outlook.com email trigger revision, resource-group Bicep recipe — validated `2026-12-12T20:01:37Z`):
+
+- [x] 1. Core Validation (CLI, auth, build, validate, what-if) — `scripts/email-trigger.bicep` and `scripts/main.bicep`
+- [x] 2. Linting (optional) — `az bicep lint` (only expected BCP081 preview type warnings)
+- [x] 3. Azure Policy Validation — `0` policy assignments blocking `rg-jjsandbox`
+- [x] Node.js runtime check (all recipes) — N/A (Python 3 FastAPI + Bicep + .NET 10; no Node.js runtime used)
+- [x] Static RBAC verification — `Container Apps SandboxGroup Data Owner` (`c24cf47c-5077-412d-a19c-45202126392c`) scoped strictly to `Microsoft.App/sandboxGroups/jjsandbox-gr1` for Connector Namespace MI (`jjsandbox-gr1-connectors-map-egg`, `principalType: ServicePrincipal`)
+
+| Check | Command | Result | Timestamp (UTC) |
+|---|---|---|---|
+| Bicep build & lint | `az bicep lint --file scripts\email-trigger.bicep` & `scripts\main.bicep`; `az bicep build --file scripts\email-trigger.bicep --stdout` | PASS (0 errors; BCP081 preview type warnings only) | `2026-12-12T20:01:37Z` |
+| ARM validate (`email-trigger.bicep`) | `az deployment group validate --subscription 80214fc0-7aff-43b6-bbff-cf81a36cbb10 --resource-group rg-jjsandbox --template-file scripts\email-trigger.bicep --parameters sandboxId=c67a82bf-c4e4-41b1-8fba-ccf3af1841c6 pollIntervalMinutes=60 fetchOnlyWithAttachment=false` | `Succeeded` | `2026-12-12T20:01:37Z` |
+| ARM what-if (`email-trigger.bicep`) | `az deployment group what-if ... --template-file scripts\email-trigger.bicep --parameters sandboxId=c67a82bf-c4e4-41b1-8fba-ccf3af1841c6 pollIntervalMinutes=60 fetchOnlyWithAttachment=false` | `Succeeded` — creates 3 resources (`roleAssignments`, `connections/outlook-personal`, `triggerConfigs/outlook-new-email`), 0 destructive changes | `2026-12-12T20:01:37Z` |
+| ARM validate (`main.bicep`) | `az deployment group validate --subscription 80214fc0-7aff-43b6-bbff-cf81a36cbb10 --resource-group rg-jjsandbox --template-file scripts\main.bicep` | `Succeeded` | `2026-12-12T20:01:37Z` |
+| Azure Policy check | `az policy assignment list --subscription 80214fc0-7aff-43b6-bbff-cf81a36cbb10 -g rg-jjsandbox --disable-scope-strict-match` | PASS (`0` policy assignments) | `2026-12-12T20:01:37Z` |
+| Python unit tests | `python -m unittest discover -s tests -v` | PASS (`6/6` tests OK in 0.94s) | `2026-12-12T20:01:37Z` |
+| Shell & PowerShell syntax | `bash -n hermes\start.sh`; PS AST parse on `scripts\deploy.ps1` & `scripts\setup-outlook-trigger.ps1` | PASS (0 syntax errors) | `2026-12-12T20:01:37Z` |
+| Static RBAC role check | `az role definition list --name c24cf47c-5077-412d-a19c-45202126392c` + review of `scripts\email-trigger.bicep` | PASS (`Container Apps SandboxGroup Data Owner` on `jjsandbox-gr1` scope only) | `2026-12-12T20:01:37Z` |
+
+---
 
 ## Workspace files revision (2026-12-11)
 

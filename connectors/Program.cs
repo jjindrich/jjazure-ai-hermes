@@ -38,6 +38,8 @@ await using var app = builder.Build();
 app.MapGet("/healthz", () => Results.NoContent());
 app.MapPost("/api/uploadPdf", (HttpRequest request, UploadPdf upload, CancellationToken cancellation) =>
     upload.RunAsync(request, cancellation));
+app.MapPost("/api/appendElectricityExcel", (HttpRequest request, UploadPdf upload, CancellationToken cancellation) =>
+    upload.RunAppendExcelAsync(request, cancellation));
 // Every MCP request (initialize, tools/list, tools/call) needs the same key as the REST route.
 app.UseWhen(context => context.Request.Path.StartsWithSegments("/mcp"), mcp => mcp.Use(async (context, next) =>
 {

@@ -35,6 +35,9 @@ public sealed class UploadPdf(UploaderProvider provider, IConfiguration configur
     public async Task<IResult> RunAsync(HttpRequest request, CancellationToken cancellation) =>
         Respond(Authenticate(request) ?? await ExecuteAsync(request.Body, cancellation));
 
+    public async Task<IResult> RunAppendExcelAsync(HttpRequest request, CancellationToken cancellation) =>
+        Respond(Authenticate(request) ?? await ExecuteAppendExcelAsync(request.Body, cancellation));
+
     // Returns the rejection to send, or null when the request carries the configured key.
     internal UploadResult? Authenticate(HttpRequest request)
     {
@@ -75,6 +78,28 @@ public sealed class UploadPdf(UploaderProvider provider, IConfiguration configur
         }
         if (result.UpstreamStatus is { } upstream)
             logger.LogError("OneDrive PDF upload failed: HTTP {Status} {Detail}", (int)upstream, result.UpstreamDetail);
+        return result;
+    }
+
+    internal async Task<UploadResult> ExecuteAppendExcelAsync(Stream body, CancellationToken cancellation)
+    {
+        if (GetUploader() is not { } uploader)
+            return UploadResult.Error(HttpStatusCode.ServiceUnavailable, "upload_not_configured");
+
+        UploadResult result;
+        try
+        {
+            result = await new ExcelAppender(uploader).AppendAsync(body, cancellation);
+        }
+        catch (Exception e) when (e is HttpRequestException or RequestFailedException or OAuthException or
+            JsonException or InvalidOperationException or AuthenticationFailedException ||
+            (e is OperationCanceledException && !cancellation.IsCancellationRequested))
+        {
+            logger.LogError("OneDrive Excel append could not be confirmed ({Type}: {Message})", e.GetType().Name, e.Message);
+            result = UploadResult.Error(HttpStatusCode.BadGateway, "onedrive_unavailable");
+        }
+        if (result.UpstreamStatus is { } upstream)
+            logger.LogError("OneDrive Excel append failed: HTTP {Status} {Detail}", (int)upstream, result.UpstreamDetail);
         return result;
     }
 

@@ -22,6 +22,10 @@ public sealed class PdfUploader(
     private const int MaxPdfBytes = 4 * 1024 * 1024;
     private const int MaxRequestBytes = (MaxPdfBytes + 2) / 3 * 4 + 2048;
 
+    internal IReadOnlyDictionary<string, string> Folders => folders;
+    internal Func<CancellationToken, Task<string>> GetToken => getToken;
+    internal HttpClient Http => http;
+
     public IReadOnlyCollection<string> FolderAliases => [.. folders.Keys];
 
     public static IReadOnlyDictionary<string, string> ParseFolders(string json)
@@ -88,7 +92,7 @@ public sealed class PdfUploader(
     }
 
     // The file is already stored at this point, so an unreadable response must not turn success into an error.
-    private static async Task<(string? Id, string? WebUrl)> ReadItemAsync(HttpResponseMessage response, CancellationToken cancellation)
+    internal static async Task<(string? Id, string? WebUrl)> ReadItemAsync(HttpResponseMessage response, CancellationToken cancellation)
     {
         try
         {
@@ -105,7 +109,7 @@ public sealed class PdfUploader(
     }
 
     // Signs the stored file in its OneDrive description; failure is reported as signed=false, not as a failed upload.
-    private async Task<bool> SignAsync(string itemId, CancellationToken cancellation)
+    internal async Task<bool> SignAsync(string itemId, CancellationToken cancellation)
     {
         try
         {
@@ -138,7 +142,7 @@ public sealed class PdfUploader(
     private static UploadResult BadRequest(string code) => UploadResult.Error(HttpStatusCode.BadRequest, code);
 
     // Keeps Graph's error code and request ID for the log only; neither is returned to the caller.
-    private static async Task<UploadResult> GraphErrorAsync(HttpResponseMessage response, CancellationToken cancellation)
+    internal static async Task<UploadResult> GraphErrorAsync(HttpResponseMessage response, CancellationToken cancellation)
     {
         if (response.StatusCode == HttpStatusCode.Conflict)
             return UploadResult.Error(HttpStatusCode.Conflict, "file_already_exists");

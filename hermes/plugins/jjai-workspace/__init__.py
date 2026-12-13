@@ -1,231 +1,12 @@
-"""JJai working files: signed PDFs in the Hermes workspace, sent to OneDrive through the jjai_pdf MCP connector.
+"""Thin Hermes plugin adapter for JJai workspace tools (logic lives in C# /opt/jjai/jjai-email-trigger)."""
 
-The model never handles base64: ``send_file_to_onedrive`` reads the file from the workspace and calls the
-connector's ``upload_pdf`` itself. The connector is reached through ``ctx.call_mcp``, which needs
-``plugins.entries.jjai-workspace.mcp_allowlist: [jjai_pdf]`` (start.sh manages it).
-"""
-
-import base64
 import json
 import os
-import re
-import unicodedata
-from datetime import datetime, timezone
-from pathlib import Path
-from xml.sax.saxutils import escape
+import subprocess
 
 TOOLSET = "jjai_workspace"
 MCP_SERVER = "jjai_pdf"
-MAX_PDF_BYTES = 4 * 1024 * 1024
-MAX_CONTENT_CHARS = 200_000
-FONT_DIR = Path("/usr/share/fonts/truetype/dejavu")
-SIGNATURE = "JJai"
-CREDITS = {"cs": ("Vytvořil asistent JJai", "Strana"), "en": ("Created by assistant JJai", "Page")}
-_BAD_NAME = re.compile(r'["*:<>?/\\|\x00-\x1f\x7f]')
-_TABLE_RULE = re.compile(r"^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?$")
-
-
-def _hermes_home() -> Path:
-    try:
-        from hermes_constants import get_hermes_home
-        return Path(get_hermes_home())
-    except Exception:
-        return Path(os.environ.get("HERMES_HOME") or "/opt/data")
-
-
-def workspace() -> Path:
-    root = _hermes_home() / "workspace"
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    return root.resolve()
-
-
-def _ok(**data) -> str:
-    return json.dumps({"success": True, **data}, ensure_ascii=False)
-
-
-def _err(message: str, **data) -> str:
-    return json.dumps({"success": False, "error": message, **data}, ensure_ascii=False)
-
-
-def pdf_name(value) -> str:
-    """A plain OneDrive-safe file name ending in .pdf (the backend applies the same rules)."""
-    name = str(value or "").strip()
-    if name and not name.lower().endswith(".pdf"):
-        name += ".pdf"
-    if not 4 < len(name) <= 150 or name.startswith(".") or _BAD_NAME.search(name):
-        raise ValueError('invalid filename: use a plain name ending in .pdf, at most 150 characters, '
-                         'without a folder path or any of " * : < > ? / \\ |')
-    return name
-
-
-def folder_alias(value) -> str:
-    """Approved folder aliases are lowercase ASCII, so "Elektřina" becomes "elektrina"."""
-    text = unicodedata.normalize("NFKD", str(value or "")).encode("ascii", "ignore").decode()
-    alias = re.sub(r"[^a-z0-9-]+", "-", text.strip().lower()).strip("-")
-    if not re.fullmatch(r"[a-z][a-z0-9-]{0,39}", alias):
-        raise ValueError("folder is required: an approved OneDrive folder alias such as elektrina")
-    return alias
-
-
-def resolve_in_workspace(value) -> Path:
-    raw = str(value or "").strip()
-    if not raw:
-        raise ValueError("path is required")
-    root = workspace()
-    candidate = Path(raw)
-    if not candidate.is_absolute():
-        candidate = root / candidate
-    resolved = candidate.resolve()
-    if resolved != root and root not in resolved.parents:
-        raise ValueError(f"path must be inside the workspace {root}")
-    return resolved
-
-
-# ---------------------------------------------------------------------------------------------- PDF rendering
-
-
-def _fonts() -> tuple[str, str]:
-    from reportlab.lib.fonts import addMapping
-    from reportlab.pdfbase import pdfmetrics
-    from reportlab.pdfbase.ttfonts import TTFont
-
-    if "JJaiSans" not in pdfmetrics.getRegisteredFontNames():
-        regular, bold = FONT_DIR / "DejaVuSans.ttf", FONT_DIR / "DejaVuSans-Bold.ttf"
-        if not (regular.is_file() and bold.is_file()):
-            raise RuntimeError(f"DejaVu fonts are missing in {FONT_DIR}")
-        oblique = FONT_DIR / "DejaVuSans-Oblique.ttf"
-        bold_oblique = FONT_DIR / "DejaVuSans-BoldOblique.ttf"
-        pdfmetrics.registerFont(TTFont("JJaiSans", str(regular)))
-        pdfmetrics.registerFont(TTFont("JJaiSans-Bold", str(bold)))
-        pdfmetrics.registerFont(TTFont("JJaiSans-Oblique", str(oblique if oblique.is_file() else regular)))
-        pdfmetrics.registerFont(TTFont("JJaiSans-BoldOblique",
-                                       str(bold_oblique if bold_oblique.is_file() else bold)))
-        addMapping("JJaiSans", 0, 0, "JJaiSans")
-        addMapping("JJaiSans", 1, 0, "JJaiSans-Bold")
-        addMapping("JJaiSans", 0, 1, "JJaiSans-Oblique")
-        addMapping("JJaiSans", 1, 1, "JJaiSans-BoldOblique")
-    return "JJaiSans", "JJaiSans-Bold"
-
-
-def _inline(text: str) -> str:
-    text = escape(text.strip())
-    text = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", r'<link href="\2" color="blue">\1</link>', text)
-    text = re.sub(r"\*\*(.+?)\*\*|__(.+?)__", lambda m: f"<b>{m.group(1) or m.group(2)}</b>", text)
-    text = re.sub(r"(?<![\w*])\*(?!\s)(.+?)(?<!\s)\*(?![\w*])", r"<i>\1</i>", text)
-    return re.sub(r"`([^`]+)`", r"\1", text)
-
-
-def _cells(line: str) -> list[str]:
-    return [cell.strip() for cell in line.strip().strip("|").split("|")]
-
-
-def _flowables(content: str, styles: dict, width: float) -> list:
-    from reportlab.lib import colors
-    from reportlab.platypus import HRFlowable, Paragraph, Spacer, Table, TableStyle
-
-    story: list = []
-    lines = content.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    paragraph: list[str] = []
-
-    def flush() -> None:
-        if paragraph:
-            story.append(Paragraph("<br/>".join(_inline(part) for part in paragraph), styles["body"]))
-            paragraph.clear()
-
-    i = 0
-    while i < len(lines):
-        line = lines[i].rstrip()
-        stripped = line.strip()
-        if not stripped:
-            flush()
-        elif stripped.startswith("|"):
-            flush()
-            block = []
-            while i < len(lines) and lines[i].strip().startswith("|"):
-                block.append(lines[i].strip())
-                i += 1
-            header = len(block) > 1 and bool(_TABLE_RULE.match(block[1]))
-            rows = [_cells(row) for row in block if not _TABLE_RULE.match(row)]
-            columns = max(len(row) for row in rows)
-            data = [[Paragraph(_inline(cell), styles["th" if header and r == 0 else "cell"])
-                     for cell in row + [""] * (columns - len(row))] for r, row in enumerate(rows)]
-            table = Table(data, colWidths=[width / columns] * columns, repeatRows=1 if header else 0)
-            commands = [("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#9aa5b1")),
-                        ("VALIGN", (0, 0), (-1, -1), "TOP")]
-            if header:
-                commands.append(("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#e4e9ef")))
-            table.setStyle(TableStyle(commands))
-            story += [table, Spacer(1, 6)]
-            continue
-        elif re.fullmatch(r"(-{3,}|\*{3,}|_{3,})", stripped):
-            flush()
-            story.append(HRFlowable(width="100%", thickness=0.5, color=colors.grey, spaceBefore=4, spaceAfter=6))
-        elif (heading := re.match(r"(#{1,4})\s+(.*)", stripped)):
-            flush()
-            story.append(Paragraph(_inline(heading.group(2)), styles[f"h{min(len(heading.group(1)), 3)}"]))
-        elif (bullet := re.match(r"[-*•+]\s+(.*)", stripped)):
-            flush()
-            story.append(Paragraph(_inline(bullet.group(1)), styles["bullet"], bulletText="•"))
-        elif (number := re.match(r"(\d{1,3}[.)])\s+(.*)", stripped)):
-            flush()
-            story.append(Paragraph(_inline(number.group(2)), styles["bullet"], bulletText=number.group(1)))
-        else:
-            paragraph.append(stripped)
-        i += 1
-    flush()
-    return story
-
-
-def build_pdf(target: Path, title: str, content: str, language: str = "cs") -> int:
-    """Render simple Markdown to an A4 PDF with Czech-capable fonts, a JJai footer and signature."""
-    from reportlab.lib import colors
-    from reportlab.lib.pagesizes import A4
-    from reportlab.lib.styles import ParagraphStyle
-    from reportlab.lib.units import mm
-    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer
-
-    regular, bold = _fonts()
-    credit, page_word = CREDITS.get(language, CREDITS["cs"])
-    stamp = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M")
-    base = ParagraphStyle("body", fontName=regular, fontSize=10.5, leading=14.5, spaceAfter=6)
-    styles = {
-        "body": base,
-        "cell": ParagraphStyle("cell", parent=base, fontSize=9.5, leading=12.5, spaceAfter=0),
-        "th": ParagraphStyle("th", parent=base, fontName=bold, fontSize=9.5, leading=12.5, spaceAfter=0),
-        "bullet": ParagraphStyle("bullet", parent=base, leftIndent=16, bulletIndent=4, spaceAfter=2,
-                                 bulletFontName=regular),
-        "title": ParagraphStyle("title", parent=base, fontName=bold, fontSize=18, leading=23, spaceAfter=10),
-        "h1": ParagraphStyle("h1", parent=base, fontName=bold, fontSize=15, leading=19, spaceBefore=8),
-        "h2": ParagraphStyle("h2", parent=base, fontName=bold, fontSize=13, leading=17, spaceBefore=6),
-        "h3": ParagraphStyle("h3", parent=base, fontName=bold, fontSize=11.5, leading=15, spaceBefore=4),
-        "sign": ParagraphStyle("sign", parent=base, fontName=bold, spaceBefore=10),
-    }
-
-    def footer(canvas, doc) -> None:
-        canvas.saveState()
-        canvas.setFont(regular, 8)
-        canvas.setFillColor(colors.grey)
-        canvas.drawString(doc.leftMargin, 10 * mm, f"{credit} · {stamp}")
-        canvas.drawRightString(A4[0] - doc.rightMargin, 10 * mm, f"{page_word} {doc.page}")
-        canvas.restoreState()
-
-    tmp = target.with_name(f".{target.name}.tmp")
-    doc = SimpleDocTemplate(str(tmp), pagesize=A4, leftMargin=18 * mm, rightMargin=18 * mm, topMargin=18 * mm,
-                            bottomMargin=20 * mm, title=title, author=SIGNATURE, creator="JJai (Hermes)",
-                            subject=credit)
-    story = [Paragraph(_inline(title), styles["title"])] if title else []
-    story += _flowables(content, styles, doc.width)
-    story += [Spacer(1, 4), Paragraph(f"— {SIGNATURE}", styles["sign"])]
-    try:
-        doc.build(story, onFirstPage=footer, onLaterPages=footer)
-        os.replace(tmp, target)
-    finally:
-        tmp.unlink(missing_ok=True)
-    return doc.page
-
-
-# ---------------------------------------------------------------------------------------------- tools
-
+TRIGGER_BIN = os.environ.get("JJAI_TRIGGER_BIN", "/opt/jjai/jjai-email-trigger")
 
 CREATE_SCHEMA = {
     "name": "workspace_create_pdf",
@@ -271,44 +52,38 @@ SEND_SCHEMA = {
     },
 }
 
+APPEND_EXCEL_SCHEMA = {
+    "name": "append_electricity_excel",
+    "description": (
+        "Append one extracted electricity invoice row (billing period, amount in CZK, electricity consumption in kWh) "
+        "to an Excel (.xlsx) workbook in an approved OneDrive folder through the OneDrive connector. Creates the "
+        "workbook with Czech headers if missing, or appends a row to the existing file without losing existing rows. "
+        "Duplicate invoice rows are skipped automatically. After success, tell the user that JJai updated the Excel, "
+        "include the returned webUrl and sign as JJai."),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "folder": {"type": "string", "description": "Approved OneDrive folder alias, e.g. elektrina."},
+            "period": {"type": "string", "description": "Billing time period from the invoice, e.g. '01.11.2026 – 30.11.2026'."},
+            "amount": {"type": "number", "description": "Total billed amount in CZK (number, e.g. 4900.80)."},
+            "consumptionKwh": {"type": "number", "description": "Total electricity consumption in kWh (number; convert MWh to kWh: 1 MWh = 1000 kWh)."},
+            "filename": {"type": "string", "description": "Optional Excel file name ending in .xlsx (default 'faktury-elektrina.xlsx')."},
+            "supplier": {"type": "string", "description": "Optional supplier name, e.g. 'Pražská plynárenská, a.s.'."},
+            "invoiceNumber": {"type": "string", "description": "Optional invoice number / variable symbol."},
+            "dueDate": {"type": "string", "description": "Optional payment due date, e.g. '29.12.2026'."},
+            "pdfFilename": {"type": "string", "description": "Optional archived PDF file name on OneDrive."},
+        },
+        "required": ["folder", "period", "amount", "consumptionKwh"],
+    },
+}
 
-def create_pdf(args: dict, **_kwargs) -> str:
-    try:
-        filename = pdf_name(args.get("filename"))
-        title = str(args.get("title") or "").strip()
-        content = str(args.get("content") or "")
-        if not content.strip():
-            raise ValueError("content is required")
-        if len(content) > MAX_CONTENT_CHARS:
-            raise ValueError(f"content is longer than {MAX_CONTENT_CHARS} characters")
-        language = str(args.get("language") or "cs").lower()
-        target = resolve_in_workspace(filename)
-        if target.exists() and not args.get("overwrite"):
-            raise ValueError(f"{filename} already exists in the workspace; choose another name or set overwrite")
-        pages = build_pdf(target, title, content, language)
-        size = target.stat().st_size
-        if size > MAX_PDF_BYTES:
-            return _err("the PDF is larger than 4 MiB and cannot be sent to OneDrive", path=filename, bytes=size)
-        return _ok(path=filename, absolute_path=str(target), bytes=size, pages=pages, signed_by=SIGNATURE)
-    except ValueError as exc:
-        return _err(str(exc))
-    except Exception as exc:  # reportlab/font/disk problems reach the model as a readable error
-        return _err(f"PDF creation failed: {type(exc).__name__}: {exc}")
+
+def _json(payload: dict) -> str:
+    return json.dumps(payload, ensure_ascii=False)
 
 
-def list_files(_args: dict, **_kwargs) -> str:
-    root = workspace()
-    files = []
-    for path in sorted(root.rglob("*")):
-        relative = path.relative_to(root)
-        if any(part.startswith(".") for part in relative.parts) or path.is_symlink() or not path.is_file():
-            continue
-        stat = path.stat()
-        files.append({"path": relative.as_posix(), "bytes": stat.st_size,
-                      "modified": datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat(timespec="seconds")})
-        if len(files) >= 200:
-            break
-    return _ok(workspace=str(root), files=files)
+def _err(message: str, **extra) -> str:
+    return _json({"success": False, "error": message, **extra})
 
 
 def _parse(value):
@@ -324,33 +99,74 @@ def _parse(value):
     return value
 
 
+def _run_cli(command: str, args: dict | None = None) -> tuple[str, dict | None]:
+    env = os.environ.copy()
+    home = env.get("HERMES_HOME", "/opt/data")
+    env.setdefault("DOTNET_BUNDLE_EXTRACT_BASE_DIR", os.path.join(home, ".dotnet-extract"))
+    try:
+        proc = subprocess.run(
+            [TRIGGER_BIN, command],
+            input=_json(args or {}),
+            capture_output=True,
+            text=True,
+            timeout=120,
+            env=env,
+        )
+    except Exception as exc:
+        err = _err(f"JJai C# helper failed: {type(exc).__name__}: {exc}")
+        return err, None
+    out = (proc.stdout or "").strip()
+    if proc.returncode != 0 or not out:
+        detail = (proc.stderr or out or f"exit {proc.returncode}").strip()
+        return _err(f"JJai C# helper error: {detail[:300]}"), None
+    try:
+        return out, json.loads(out)
+    except ValueError:
+        return _err(f"Invalid helper response: {out[:200]}"), None
+
+
+def _call_onedrive(call_mcp, tool: str, arguments: dict, fail_msg: str, extra: dict, success_key: str, instructions: str) -> str:
+    try:
+        result = call_mcp(MCP_SERVER, tool, arguments, timeout=180)
+    except PermissionError as exc:
+        return _err(f"the OneDrive connector is not allowed for this plugin: {exc}")
+    except Exception as exc:
+        return _err(f"the OneDrive connector call failed: {type(exc).__name__}: {exc}")
+    if not result.get("ok"):
+        return _err(fail_msg, detail=_parse(result.get("error")), **extra)
+    return _json({"success": True, success_key: _parse(result.get("result")), **extra, "instructions": instructions})
+
+
+def create_pdf(args: dict, **_kwargs) -> str:
+    return _run_cli("workspace-create-pdf", args)[0]
+
+
+def list_files(_args: dict, **_kwargs) -> str:
+    return _run_cli("workspace-list-files")[0]
+
+
 def make_send(call_mcp):
     def send(args: dict, **_kwargs) -> str:
-        try:
-            source = resolve_in_workspace(args.get("path"))
-            folder = folder_alias(args.get("folder"))
-            filename = pdf_name(args.get("filename") or source.name)
-            if not source.is_file():
-                raise ValueError(f"file not found in the workspace: {args.get('path')}")
-            if source.stat().st_size > MAX_PDF_BYTES:
-                raise ValueError("the file is larger than 4 MiB")
-            data = source.read_bytes()
-            if not data.startswith(b"%PDF-"):
-                raise ValueError("only PDF files can be sent to OneDrive; create one with workspace_create_pdf")
-        except ValueError as exc:
-            return _err(str(exc))
-        arguments = {"folder": folder, "filename": filename, "contentBase64": base64.b64encode(data).decode("ascii")}
-        try:
-            result = call_mcp(MCP_SERVER, "upload_pdf", arguments, timeout=180)
-        except PermissionError as exc:
-            return _err(f"the OneDrive connector is not allowed for this plugin: {exc}")
-        except Exception as exc:
-            return _err(f"the OneDrive connector call failed: {type(exc).__name__}: {exc}")
-        if not result.get("ok"):
-            return _err("OneDrive upload failed", detail=_parse(result.get("error")), folder=folder, filename=filename)
-        return _ok(uploaded=_parse(result.get("result")), source=source.relative_to(workspace()).as_posix(),
-                   instructions="Tell the user that JJai saved the file, include webUrl and sign as JJai.")
+        raw, data = _run_cli("workspace-prepare-upload", args)
+        if not data or not data.get("success"):
+            return raw
+        return _call_onedrive(
+            call_mcp, "upload_pdf", data["arguments"], "OneDrive upload failed",
+            {"folder": data["folder"], "filename": data["filename"], "source": data["source"]},
+            "uploaded", "Tell the user that JJai saved the file, include webUrl and sign as JJai.")
     return send
+
+
+def make_append_excel(call_mcp):
+    def append_excel(args: dict, **_kwargs) -> str:
+        raw, data = _run_cli("workspace-validate-excel", args)
+        if not data or not data.get("success"):
+            return raw
+        return _call_onedrive(
+            call_mcp, "append_electricity_excel", data["arguments"], "OneDrive Excel append failed",
+            {"folder": data["folder"], "filename": data["filename"]},
+            "excel", "Tell the user that JJai updated the Excel workbook on OneDrive, include webUrl and sign as JJai.")
+    return append_excel
 
 
 def register(ctx) -> None:
@@ -360,3 +176,5 @@ def register(ctx) -> None:
                       description=LIST_SCHEMA["description"], emoji="🗂️")
     ctx.register_tool(name="send_file_to_onedrive", toolset=TOOLSET, schema=SEND_SCHEMA,
                       handler=make_send(ctx.call_mcp), description=SEND_SCHEMA["description"], emoji="☁️")
+    ctx.register_tool(name="append_electricity_excel", toolset=TOOLSET, schema=APPEND_EXCEL_SCHEMA,
+                      handler=make_append_excel(ctx.call_mcp), description=APPEND_EXCEL_SCHEMA["description"], emoji="📊")

@@ -5,9 +5,11 @@ Osobní asistent JJai používá Hermes Webapp 0.23.6, GitHub Copilot a skill
 
 | Složka | Obsah |
 |---|---|
-| `hermes/` | Vlastní image a konfigurace Hermesu: `Dockerfile`, `start.sh`, `config.yaml`, `SOUL.md`, `SKILL.md`, plugin `plugins/jjai-workspace/` |
-| `scripts/` | Nasazení: `main.bicep`, `deploy.ps1`, PDF backend `pdf-upload.bicep`, `deploy-pdf-upload.ps1` a lokální test |
-| `connectors/` | PDF backend (REST + MCP) a konfigurace povolených složek |
+| `hermes/` | Vlastní multi-stage image a konfigurace Hermesu: `Dockerfile`, `start.sh`, `config.yaml`, `SOUL.md`, `SKILL.md`, skill `skills/electricity-billing/`, tenký plugin adaptér `plugins/jjai-workspace/` |
+| `trigger/` | C# (.NET 10) self-contained binárka `jjai-email-trigger` — HTTP přijímač Outlook triggeru (port `9121`), PDF extrakce (`PdfPig`), generování českých PDF (`PDFsharp-MigraDoc`), synchronizace `config.yaml` (`YamlDotNet`), MCP probe a zápis nepřečtených notifikací do Web UI (`Microsoft.Data.Sqlite`) |
+| `trigger.tests/` | xUnit testy pro `trigger/` |
+| `scripts/` | Nasazení: `main.bicep`, `deploy.ps1`, Outlook trigger `email-trigger.bicep`, `setup-outlook-trigger.ps1`, PDF backend `pdf-upload.bicep`, `deploy-pdf-upload.ps1` a lokální test |
+| `connectors/` | C# (.NET 10) PDF & Excel backend (REST + MCP) a konfigurace povolených složek |
 
 `config.yaml`, `SOUL.md` a `SKILL.md` jsou součástí image.
 Hermes je při prvním spuštění převezme svým standardním inicializačním
@@ -185,14 +187,19 @@ Volitelný **JJai PDF upload** je ASP.NET Core služba na **Azure Container Apps
 Consumption**. Běží odděleně od Hermes sandboxu a bez požadavků se škáluje na
 nulu. Je nasazená v Germany West Central na
 `https://jjai-pdf-upload.blackhill-c2fba916.germanywestcentral.azurecontainerapps.io`.
-Nabízí REST `POST /api/upload-pdf` a MCP endpoint `/mcp` (stateless HTTP) s nástroji
-`upload_pdf` a `list_pdf_folders`. Oba vyžadují hlavičku `X-JJai-Upload-Key`.
-`connectors/folders.json` je seznam povolených cílů; první je
-`elektrina` → `/Test/Elektrina`. JJai posílá jen alias, název nového
-souboru a jeho obsah v base64 (PDF do 4 MiB). Ukládání odmítne neznámý alias, cestu v
-názvu i jméno existujícího souboru (`409 file_already_exists`). Uložený soubor
-dostane popis `Uložil asistent JJai. — JJai`. Čtení, přepisování a mazání nejsou
-součástí rozhraní. Na Outlook ani Excel tato integrace nesahá.
+Nabízí REST `POST /api/upload-pdf`, `POST /api/appendElectricityExcel` a MCP
+endpoint `/mcp` (stateless HTTP) s nástroji `upload_pdf`,
+`append_electricity_excel` a `list_pdf_folders`. Všechny vyžadují hlavičku
+`X-JJai-Upload-Key`. `connectors/folders.json` je seznam povolených cílů; první
+je `elektrina` → `/Test/Elektrina`. Pro PDF posílá JJai jen alias, název nového
+souboru a obsah v base64 (PDF do 4 MiB); ukládání odmítne neznámý alias, cestu v
+názvu i jméno existujícího souboru (`409 file_already_exists`). Pro Excel
+(`append_electricity_excel`) backend v téže schválené složce vytvoří nebo
+rozšíří `.xlsx` sešit (`faktury-elektrina.xlsx`) o nový řádek s vytěženými
+údaji faktury (ETag `If-Match` ochrana proti souběhu, deduplikace, sanitizace
+proti formula injection). Uložený soubor dostane popis
+`Uložil asistent JJai. — JJai`. Mazání a přístup mimo schválené složky nejsou
+součástí rozhraní.
 
 Backend používá delegované `Files.ReadWrite` s osobním účtem, protože cíl je
 mimo `Apps/JJai`. Microsoft omezení na tyto složky nevynucuje: při nastavení
@@ -289,6 +296,7 @@ plugin Hermesu `hermes/plugins/jjai-workspace` (image ho má v
 | `workspace_create_pdf` | Z jednoduchého Markdownu (nadpisy, odstavce, odrážky, číslované body, tabulky, tučné/kurzíva, odkazy) vytvoří A4 PDF s fonty DejaVu (česká diakritika), patičkou „Vytvořil asistent JJai · datum“, číslem strany, podpisem „— JJai“ a autorem `JJai` v metadatech. Existující soubor bez `overwrite` nepřepíše. |
 | `workspace_list_files` | Vypíše soubory ve workspace (cesta, velikost, čas změny). |
 | `send_file_to_onedrive` | Načte PDF z workspace (cesta musí zůstat uvnitř workspace, symlinky ven se odmítnou, jen `%PDF-`, max. 4 MiB), normalizuje alias složky („Elektřina“ → `elektrina`) a zavolá `upload_pdf` MCP konektoru přes `ctx.call_mcp`. Model tak base64 nikdy neskládá ani nekopíruje. |
+| `append_electricity_excel` | Připíše jeden řádek vytěžených údajů z faktury za elektřinu (**Časové období**, **Částka (Kč)**, **Spotřeba elektřiny (kWh)** + volitelně dodavatel, číslo faktury, splatnost, PDF soubor) do `faktury-elektrina.xlsx` ve schválené složce OneDrive (`elektrina`). Pokud soubor neexistuje, vytvoří nový sešit s českým záhlavím; pokud existuje, zachová původní řádky, doplní nový (s ETag ochranou, deduplikací a sanitizací proti Excel formula injection) a podepíše jej jako `JJai`. |
 
 Plugin smí volat jen MCP server `jjai_pdf`
 (`plugins.entries.jjai-workspace.mcp_allowlist`). `terminal.cwd` ukazuje na
@@ -310,7 +318,39 @@ Konverzace založené před touto změnou měly uložený `cwd` `/root`; v
 Příklad zadání: „Připrav PDF se seznamem státních svátků 2027 a nahraj ho na
 OneDrive do složky Elektrina.“
 
-Omezení: na OneDrive lze posílat jen PDF, protože backend jiné typy nepřijímá.
-Nástroj předává PDF konektoru jako base64 v argumentu MCP volání (do 4 MiB).
-Pro přílohy z Outlooku bude vhodnější nástroj, který si přílohu stáhne na
-straně serveru.
+Omezení: na OneDrive lze přes konektor ukládat jen PDF (do 4 MiB, base64 v MCP
+volání) a připisovat řádky faktur za elektřinu do `.xlsx` sešitu ve schválené
+složce (`append_electricity_excel`).
+
+## Probouzení sandboxu z osobního Outlook.com a fakturace elektřiny
+
+Automatické probouzení zajišťuje nativní **ACA Sandboxes Trigger** ve
+stávajícím Connector Namespace `jjsandbox-gr1-connectors-map-egg` bez nutnosti
+vytvářet nový sandbox:
+
+| Část | Soubor / Prostředek | Účel |
+|---|---|---|
+| Připojení Outlook.com | `outlook-personal` (`scripts/email-trigger.bicep`) | Spravovaný konektor `outlook` pro osobní účet Microsoft (jednorázové OAuth schválení přes `listConsentLinks`) |
+| RBAC | `Container Apps SandboxGroup Data Owner` na `jjsandbox-gr1` | Povoluje Managed Identity Connector Namespace probouzet sandbox přes `adcproxy.io` |
+| Trigger | `outlook-new-email` (`OnNewEmailV2`, `Inbox`, `includeAttachments=true`) | Kontroluje schránku každých 60 minut (výchozí parametr `pollIntervalMinutes`) a posílá `@triggerBody()` na port `9121` |
+| Port `9121` | `scripts/setup-outlook-trigger.ps1` | Druhý `OnDemand` port zabezpečený výhradně přes Entra ID (`anonymous: false`) jen pro Managed Identity Connector Namespace |
+| Receiver v sandboxu | `trigger/` → `/opt/jjai/jjai-email-trigger` (C# .NET 10 single-file binárka spouštěná v `hermes/start.sh`) | Deduplikuje zprávy (`.processed.json`), ukládá ověřené PDF přílohy (`%PDF-`, ≤ 4 MiB) do `/opt/data/workspace/inbox/<run>/`, extrahuje text přes `UglyToad.PdfPig`, ohraničuje nedůvěryhodný obsah proti prompt-injection a spouští Hermes se skillem `electricity-billing` |
+| Skill JJai | `hermes/skills/electricity-billing/SKILL.md` | Rozezná e-maily o fakturaci elektřiny, zpracuje českou analýzu, nahraje PDF přílohy do OneDrive (`elektrina`) přes `send_file_to_onedrive` a doplní vytěžená data (časové období, částka, spotřeba v kWh) do `faktury-elektrina.xlsx` přes `append_electricity_excel` s podpisem `— JJai` |
+
+Nasazení do existujícího sandboxu:
+
+```powershell
+.\scripts\deploy.ps1 -SandboxId <UUID>
+.\scripts\setup-outlook-trigger.ps1 -SandboxId <UUID>
+```
+
+Skript `setup-outlook-trigger.ps1` při prvním běhu vypíše jednorázový OAuth
+odkaz pro přihlášení k osobnímu účtu Outlook.com a počká na stav `Connected`.
+Výsledné analýzy faktur se ukládají do `/opt/data/workspace/inbox/<run>/analysis.md`,
+souhrnně do `/opt/data/workspace/inbox/electricity-billing-log.md` a pro každou
+zpracovanou fakturu za elektřinu `jjai-email-trigger` navíc přímo přes
+`Microsoft.Data.Sqlite` do databáze Hermesu (`/opt/data/state.db`) založí nový
+**nepřečtený** chat v JJai Web UI (`⚡ Faktura elektřina: <období>`), takže se
+hlášení včetně odkazů na PDF i Excel okamžitě zobrazí nahoře v levém panelu
+konverzací.
+

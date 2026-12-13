@@ -104,7 +104,7 @@ function Test-Mcp([hashtable]$Auth, [string]$Url) {
         $name = (Invoke-Mcp 'initialize' $init $Auth $Url).Body.result.serverInfo.name
         $tools = @((Invoke-Mcp 'tools/list' @{} $Auth $Url).Body.result.tools.name)
         $denied = (Invoke-Mcp 'tools/call' @{ name = 'upload_pdf'; arguments = @{ folder = 'neschvaleno'; filename = 'probe.pdf'; contentBase64 = 'JVBERi0xLjQKJSVFT0YK' } } $Auth $Url).Body.result
-        if ($name -eq 'jjai-pdf-upload' -and 'upload_pdf' -in $tools -and 'list_pdf_folders' -in $tools -and
+        if ($name -eq 'jjai-pdf-upload' -and 'upload_pdf' -in $tools -and 'append_electricity_excel' -in $tools -and 'list_pdf_folders' -in $tools -and
             $denied.isError -and $denied.content[0].text -like '*unknown_folder*') { return $tools }
         Start-Sleep 10
     }

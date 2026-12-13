@@ -58,15 +58,33 @@ if ($app.audience -ne 'AzureADMyOrg' -or !$user.accountEnabled -or !$sp.required
 $tmp = New-TemporaryFile
 $archive = $null
 $context = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) "jjai-build-$([guid]::NewGuid())")
+$publishDir = $null
 $inputs = 'Dockerfile', 'config.yaml', 'SOUL.md', 'SKILL.md', 'start.sh',
+    'skills/electricity-billing/SKILL.md',
     'plugins/jjai-workspace/plugin.yaml', 'plugins/jjai-workspace/__init__.py'
-$hermes = Join-Path $PSScriptRoot '..' 'hermes'
+$repoRoot = Join-Path $PSScriptRoot '..'
+$hermes = Join-Path $repoRoot 'hermes'
+$triggerSrc = Join-Path $repoRoot 'trigger'
 try {
     # Do not let the remote build client upload the checkout, backups or ignored files.
     foreach ($file in $inputs) {
         $target = Join-Path $context.FullName $file
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
         Copy-Item -LiteralPath (Join-Path $hermes $file) -Destination $target
+    }
+    $triggerContext = New-Item -ItemType Directory -Force -Path (Join-Path $context.FullName 'trigger')
+    Copy-Item -LiteralPath (Join-Path $triggerSrc 'JJai.EmailTrigger.csproj') -Destination $triggerContext.FullName
+    Get-ChildItem -LiteralPath $triggerSrc -Filter '*.cs' -File | ForEach-Object {
+        Copy-Item -LiteralPath $_.FullName -Destination $triggerContext.FullName
+    }
+    if ($SandboxId) {
+        $publishDir = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) "jjai-trigger-pub-$([guid]::NewGuid())")
+        dotnet publish (Join-Path $triggerSrc 'JJai.EmailTrigger.csproj') -c Release -r linux-x64 `
+            --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
+            -o $publishDir.FullName --nologo | Out-Host
+        if (-not (Test-Path -LiteralPath (Join-Path $publishDir.FullName 'jjai-email-trigger'))) {
+            throw 'Failed to publish jjai-email-trigger linux-x64 binary.'
+        }
     }
     if ($MigrateFrom) {
         # Consistent SQLite copies plus user data; no .env, auth caches, locks, sessions or old configuration.
@@ -145,26 +163,14 @@ PY
         }
     }
     if ($sandbox.state -eq 'Stopped') { aca sandbox resume --group $group --id $id | Out-Null }
+    if ($SandboxId) {
+        aca sandbox fs cp --group $group (Join-Path $publishDir.FullName 'jjai-email-trigger') "${id}:/tmp/jjai-update-email-trigger"
+    }
     if ($connections) {
         # Every connector must answer through the egress proxy, which adds the group identity's token.
-        $probe = @'
-set -eu
-/opt/hermes/.venv/bin/python - __NAMES__ <<'PY'
-import json, sys, urllib.request
-servers = json.load(open('/root/.copilot/mcp-config.json'))['mcpServers']
-body = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {
-    'protocolVersion': '2025-06-18', 'capabilities': {}, 'clientInfo': {'name': 'jjai-deploy', 'version': '1'}}}).encode()
-for name in sys.argv[1:]:
-    request = urllib.request.Request(servers[name]['url'], body, {
-        'Content-Type': 'application/json', 'Accept': 'application/json, text/event-stream'})
-    with urllib.request.urlopen(request, timeout=90) as response:
-        text = response.read().decode()
-    data = json.loads(''.join(l[5:] for l in text.splitlines() if l.startswith('data:')) or text)
-    print(f"MCP connector {name}: {data['result']['serverInfo']['name']}")
-PY
-'@
+        $probeBin = if ($SandboxId) { '/tmp/jjai-update-email-trigger' } else { '/opt/jjai/jjai-email-trigger' }
         $names = $connections | ForEach-Object { ($_ -split '/')[-1] }
-        $probe = ($probe -replace "`r", '').Replace('__NAMES__', ($names -join ' '))
+        $probe = "set -eu; chmod 755 $probeBin; DOTNET_BUNDLE_EXTRACT_BASE_DIR=/tmp/jjai-dotnet-probe $probeBin probe-mcp /root/.copilot/mcp-config.json $($names -join ' '); rm -rf /tmp/jjai-dotnet-probe"
         $answers = aca sandbox exec --group $group --id $id -c $probe
         foreach ($name in $names) {
             if (-not ($answers -match "^MCP connector $([regex]::Escape($name)): ")) { throw "MCP connector $name does not answer; gateway remains stopped." }
@@ -207,7 +213,8 @@ rm /tmp/jjai-state.tgz
     if ($callback -cnotin $confirmed) { throw 'Entra callback was not saved; gateway remains stopped.' }
     if ($SandboxId) {
         foreach ($file in $inputs | Select-Object -Skip 1) {
-            aca sandbox fs cp --group $group (Join-Path $context.FullName $file) "${id}:/tmp/jjai-update-$(Split-Path -Leaf $file)"
+            $flat = $file -replace '[/\\]', '__'
+            aca sandbox fs cp --group $group (Join-Path $context.FullName $file) "${id}:/tmp/jjai-update-$flat"
         }
         $vars = ($spec.environment.GetEnumerator() | ForEach-Object { "$($_.Key)='$($_.Value)'" }) -join ' '
         # Same layout as the image. Older sandboxes carry legacy secrets in their environment; drop them for the gateway.
@@ -215,16 +222,25 @@ rm /tmp/jjai-state.tgz
 set -eu
 cd /tmp
 sed 's/\r`$//' jjai-update-start.sh > /opt/jjai/start.sh && chmod 755 /opt/jjai/start.sh
+install -m 755 jjai-update-email-trigger /opt/jjai/jjai-email-trigger
+rm -f /opt/jjai/email_trigger.py
 install -m 644 jjai-update-config.yaml /opt/hermes/cli-config.yaml.example
 install -m 644 jjai-update-SOUL.md /opt/hermes/docker/SOUL.md
 install -D -m 644 jjai-update-SKILL.md /opt/hermes/skills/travel/trip-planner/SKILL.md
+install -d -m 755 /opt/jjai/skills/electricity-billing /opt/hermes/skills/productivity/electricity-billing
+sed 's/\r`$//' jjai-update-skills__electricity-billing__SKILL.md > /opt/jjai/skills/electricity-billing/SKILL.md
+install -m 644 /opt/jjai/skills/electricity-billing/SKILL.md /opt/hermes/skills/productivity/electricity-billing/SKILL.md
 install -o hermes -g hermes -m 600 jjai-update-SOUL.md /opt/data/SOUL.md
 install -d -m 755 /opt/jjai/plugins/jjai-workspace
-for f in plugin.yaml __init__.py; do sed 's/\r`$//' jjai-update-`$f > /opt/jjai/plugins/jjai-workspace/`$f; done
+for f in plugin.yaml __init__.py; do sed 's/\r`$//' jjai-update-plugins__jjai-workspace__`$f > /opt/jjai/plugins/jjai-workspace/`$f; done
 chmod 644 /opt/jjai/plugins/jjai-workspace/*
-rm -rf jjai-update-* /opt/jjai/config.yaml /opt/jjai/SOUL.md /opt/jjai/skills /opt/data/.jjai-volume-ready /opt/data/.jjai-configured
+rm -rf jjai-update-* /opt/jjai/config.yaml /opt/jjai/SOUL.md /opt/data/.jjai-volume-ready /opt/data/.jjai-configured
+pkill -TERM -f '[u]vicorn.*email_trigger:app' || true
+pkill -TERM -f '[j]jai-email-trigger serve' || true
 pkill -TERM -f '[g]ateway run --no-supervise' || true
 for i in `$(seq 30); do pgrep -f '[g]ateway run --no-supervise' >/dev/null || break; sleep 1; done
+pkill -KILL -f '[u]vicorn.*email_trigger:app' || true
+pkill -KILL -f '[j]jai-email-trigger serve' || true
 pkill -KILL -f '[g]ateway run --no-supervise' || true
 printf '%s' '$url' > /opt/jjai/public-url
 env -u HERMES_DASHBOARD_OIDC_CLIENT_SECRET -u TRIP_COPILOT_TOKEN PATH="/command:`$PATH" $vars \
@@ -239,6 +255,7 @@ env -u HERMES_DASHBOARD_OIDC_CLIENT_SECRET -u TRIP_COPILOT_TOKEN PATH="/command:
 } finally {
     # The context holds only the copied inputs; the remote build does not write into it.
     if (Test-Path -LiteralPath $context.FullName) { Remove-Item -LiteralPath $context.FullName -Recurse -Force }
+    if ($publishDir -and (Test-Path -LiteralPath $publishDir.FullName)) { Remove-Item -LiteralPath $publishDir.FullName -Recurse -Force }
     Remove-Item -LiteralPath $tmp
     # The exported archive holds personal conversations and memory.
     if ($archive -and (Test-Path -LiteralPath $archive)) { Remove-Item -LiteralPath $archive }
