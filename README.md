@@ -5,19 +5,19 @@ Osobní asistent JJai používá Hermes Webapp 0.23.6, GitHub Copilot a skill
 
 | Složka | Obsah |
 |---|---|
-| `hermes/` | Vlastní multi-stage image a konfigurace Hermesu: `Dockerfile`, `start.sh`, `config.yaml`, `SOUL.md`, `SKILL.md`, skill `skills/electricity-billing/`, tenký plugin adaptér `plugins/jjai-workspace/` |
-| `trigger/` | C# (.NET 10) self-contained binárka `jjai-email-trigger` — HTTP přijímač Outlook triggeru (port `9121`), PDF extrakce (`PdfPig`), generování českých PDF (`PDFsharp-MigraDoc`), synchronizace `config.yaml` (`YamlDotNet`), MCP probe a zápis nepřečtených notifikací do Web UI (`Microsoft.Data.Sqlite`) |
+| `hermes/` | Vlastní multi-stage image a konfigurace Hermesu: `Dockerfile`, `start.sh`, `config.yaml`, `SOUL.md`, `SKILL.md`, skill `skills/electricity-billing/` (využívá vestavěné Hermes skills `pdf` a `microsoft-office` a toolsety `terminal`/`file`) |
+| `trigger/` | Tenká C# (.NET 10) self-contained binárka `jjai-email-trigger` — HTTP přijímač Outlook triggeru (port `9121`), synchronizace `config.yaml` (`YamlDotNet`), MCP probe, binární přenos `jjai-onedrive upload|download` a zápis nepřečtených notifikací do Web UI (`Microsoft.Data.Sqlite`) |
 | `trigger.tests/` | xUnit testy pro `trigger/` |
-| `scripts/` | Nasazení: `main.bicep`, `deploy.ps1`, Outlook trigger `email-trigger.bicep`, `setup-outlook-trigger.ps1`, PDF backend `pdf-upload.bicep`, `deploy-pdf-upload.ps1` a lokální test |
-| `connectors/` | C# (.NET 10) PDF & Excel backend (REST + MCP) a konfigurace povolených složek |
+| `scripts/` | Nasazení: `main.bicep`, `deploy.ps1`, Outlook trigger `email-trigger.bicep`, `setup-outlook-trigger.ps1`, OneDrive MCP backend `pdf-upload.bicep`, `deploy-pdf-upload.ps1` |
+| `connectors/` | Obecný C# (.NET 10) MCP konektor pro osobní OneDrive (`jjai-onedrive`) — libovolná složka, libovolný soubor do 4 MiB, bez mazání |
+| `connectors.tests/` | xUnit testy pro `connectors/` |
 
 `config.yaml`, `SOUL.md` a `SKILL.md` jsou součástí image.
 Hermes je při prvním spuštění převezme svým standardním inicializačním
-mechanismem. Nastavení, na kterých JJai závisí (MCP konektory, vypnuté
-toolsety `terminal`/`file`/`connections`, `terminal.cwd`, plugin
-`jjai-workspace` a jeho přístup k `jjai_pdf`), `start.sh` doplní do živého
-`/opt/data/config.yaml` při každém startu. `/opt/data` je na systémovém disku: data přežijí uspání, ne
-smazání sandboxu.
+mechanismem. Nastavení, na kterých JJai závisí (MCP konektory, zapnuté
+vestavěné toolsety `terminal` a `file`, vypnutý `connections`, `terminal.cwd`),
+`start.sh` doplní do živého `/opt/data/config.yaml` při každém startu. `/opt/data`
+je na systémovém disku: data přežijí uspání, ne smazání sandboxu.
 
 ## Co nasazuje Bicep
 
@@ -181,34 +181,31 @@ Reference: [Bicep pro skupiny sandboxů](https://learn.microsoft.com/azure/conta
 [egress a header transforms](https://sandboxes.azure.com/docs/sandboxes/sandbox/egress),
 [skupinová tajemství](https://sandboxes.azure.com/docs/sandboxes/secrets).
 
-## Ukládání PDF do osobního OneDrive
+## Obecný MCP konektor pro osobní OneDrive
 
-Volitelný **JJai PDF upload** je ASP.NET Core služba na **Azure Container Apps
-Consumption**. Běží odděleně od Hermes sandboxu a bez požadavků se škáluje na
-nulu. Je nasazená v Germany West Central na
+**JJai Personal OneDrive MCP (`jjai-onedrive`)** je ASP.NET Core služba na
+**Azure Container Apps Consumption** (protože ani Hermes ani Azure Managed APIs
+v regionu `swedencentral` nemají vestavěný konektor pro soukromý OneDrive).
+Běží odděleně od Hermes sandboxu a bez požadavků se škáluje na nulu. Je nasazená
+v Germany West Central na
 `https://jjai-pdf-upload.blackhill-c2fba916.germanywestcentral.azurecontainerapps.io`.
-Nabízí REST `POST /api/upload-pdf`, `POST /api/appendElectricityExcel` a MCP
-endpoint `/mcp` (stateless HTTP) s nástroji `upload_pdf`,
-`append_electricity_excel` a `list_pdf_folders`. Všechny vyžadují hlavičku
-`X-JJai-Upload-Key`. `connectors/folders.json` je seznam povolených cílů; první
-je `elektrina` → `/Test/Elektrina`. Pro PDF posílá JJai jen alias, název nového
-souboru a obsah v base64 (PDF do 4 MiB); ukládání odmítne neznámý alias, cestu v
-názvu i jméno existujícího souboru (`409 file_already_exists`). Pro Excel
-(`append_electricity_excel`) backend v téže schválené složce vytvoří nebo
-rozšíří `.xlsx` sešit (`faktury-elektrina.xlsx`) o nový řádek s vytěženými
-údaji faktury (ETag `If-Match` ochrana proti souběhu, deduplikace, sanitizace
-proti formula injection). Uložený soubor dostane popis
-`Uložil asistent JJai. — JJai`. Mazání a přístup mimo schválené složky nejsou
-součástí rozhraní.
 
-Backend používá delegované `Files.ReadWrite` s osobním účtem, protože cíl je
-mimo `Apps/JJai`. Microsoft omezení na tyto složky nevynucuje: při nastavení
-se seznam cest přeloží na pevná ID složek a omezení vynucuje backend.
-Graph refresh token drží oddělený Key Vault, nikdy sandbox.
+Nabízí stateless HTTP MCP endpoint `/mcp` (vyžaduje hlavičku `X-JJai-Upload-Key`)
+s 5 nedestruktivními nástroji nad **libovolnou složkou a libovolným souborem do
+4 MiB** (bez mazání):
 
-JJai se k backendu připojuje přes **MCP konektor** v Connector Namespace
-`jjsandbox-gr1-connectors-map-egg`, který je přiřazený ke skupině i
-k sandboxu (portál: ACA Sandboxes → `jjsandbox-gr1` → Connectors):
+- `onedrive_list_items` — výpis kořene nebo libovolné složky na OneDrive
+- `onedrive_create_folder` — vytvoření složky (včetně vnořené cesty, idempotentně)
+- `onedrive_download_file` — stažení souboru (base64 nebo UTF-8 text, do 4 MiB)
+- `onedrive_upload_file` — nahrání libovolného souboru (base64 nebo UTF-8 text, do 4 MiB; výchozí `overwrite=false` vrací `file_already_exists`; s popisem `Uložil asistent JJai. — JJai`)
+- `onedrive_search_files` — vyhledávání souborů a složek podle jména
+
+Backend používá delegované `Files.ReadWrite` s osobním účtem Microsoft. Graph
+refresh token drží oddělený Key Vault, nikdy sandbox.
+
+JJai se k backendu připojuje přes stávající **MCP konektor** `jjai-pdf` v
+Connector Namespace `jjsandbox-gr1-connectors-map-egg`, který je přiřazený ke
+skupině i k sandboxu (portál: ACA Sandboxes → `jjsandbox-gr1` → Connectors):
 
 | Prostředek | Název | Účel |
 |---|---|---|
@@ -216,10 +213,6 @@ k sandboxu (portál: ACA Sandboxes → `jjsandbox-gr1` → Connectors):
 | Connection | `Jjai-pdf-tab-fur` | Drží API klíč (`parameterValueSet` `apiKeyAuth`) |
 | MCP server config | `jjai-pdf` | MCP endpoint gatewaye `https://app-19.swedencentral.logic.azure.com/api/connectorGateways/…/mcpServerConfigs/jjai-pdf/mcp` |
 
-Tyto tři prostředky se vytvářejí jednorázově v portálu (connectors.azure.com:
-Custom connector → Connect an existing MCP endpoint, API key s názvem hlavičky
-`X-JJai-Upload-Key`, connection s aktuálním klíčem, MCP server). ARM vytvoření
-custom konektoru tohoto typu ani CLI `az connector-namespace` zatím nepodporují.
 `scripts/deploy.ps1` konektor připojí ke skupině se systémovou identitou skupiny;
 `aca` zároveň vytvoří přístupovou politiku této identity na connection.
 Sandbox ho dostane při vytvoření (`gatewayConnections`). ACA pak zapíše jeho
@@ -230,112 +223,46 @@ proxy) do `mcp_servers` v `/opt/data/config.yaml` (`jjai-pdf` → `jjai_pdf`)
 a odebere konektory, které sandbox už nemá. Sandbox ani Hermes klíč nevidí.
 
 Poznámky ke Graph API pro osobní OneDrive: backend nahrává jednoduchým
-`PUT …/items/{složka}:/{název}:/content?@microsoft.graph.conflictBehavior=fail`
-(do 250 MB). Upload session se nepoužívá: tělo s `name` vrací `400 invalidRequest`
-a `PUT` na upload URL `my.microsoftpersonalcontent.com` vrací `401`.
+`PUT /me/drive/root:/{cesta}:/content` (do 4 MiB) a při stahování bezpečně
+následuje přesměrování na CDN bez přeposílání Graph Bearer tokenu.
 
-1. Vytvoř samostatnou registraci Entra aplikace s podporou osobních Microsoft
-   účtů a povol **public client flows** pro device code. Nasaď
-   `scripts/pdf-upload.bicep` s parametrem `oneDriveClientId` a bez `imageTag`.
-   Tím se připraví privátní ACR, Key Vault, spravovaná identita a vyhrazená
-   podsíť ACA, zatím bez Container App. Key Vault ve výchozím stavu povolí
-   jen tuto podsíť přes service endpoint. Operátor pro nastavení potřebuje
-   oprávnění `Microsoft.KeyVault/vaults/secrets/write` na trezoru v Azure
-   Resource Manageru, nikoli přístup k jeho datovému endpointu.
-2. V `connectors` spusť s .NET SDK 10 nebo novějším `dotnet build`
-   a potom `dotnet .\bin\Debug\net10.0\JJai.PdfUpload.dll setup <client-id> <vault-ARM-id>`.
-   Přihlas se osobním účtem, ve kterém složky existují. Příkaz uloží refresh
-   token do Key Vaultu a vypíše mapu aliasů na ID pro parametr `approvedFolders`.
-   Při změně seznamu znovu spusť nastavení a aktualizuj parametr.
-3. Lokální test před nasazením (skutečný zápis do OneDrivu, refresh token jen
-   v paměti procesu, náhodný klíč se nevypisuje):
+Nasazení a rotace klíče:
 
-   ```powershell
-   .\scripts\test-pdf-upload-local.ps1 -OneDriveClientId <client-id>
-   ```
+```powershell
+.\scripts\deploy-pdf-upload.ps1            # bez rotace klíče
+.\scripts\deploy-pdf-upload.ps1 -RotateKey # s rotací klíče
+```
 
-   Skript spustí `local` režim na `http://127.0.0.1:5080`, vyžádá device-code
-   přihlášení a ověří 8 kontrol: REST 401, 400 `unknown_folder`, 201 uložení
-   testovacího PDF s podpisem, 409 při opakování, a MCP 401, `initialize` +
-   `tools/list`, `list_pdf_folders` a odmítnutí neschválené složky.
-4. Nasazení backendu a rotace klíče:
-
-   ```powershell
-   .\scripts\deploy-pdf-upload.ps1 -RotateKey
-   ```
-
-   Skript ověří, že MCP konektor míří na tento backend, vygeneruje nový
-   32bajtový klíč, uloží ho jako novou verzi `pdf-upload-api-key` přes ARM,
-   sestaví image v ACR, nasadí Bicep s připnutou verzí a ověří `/healthz`, 401 bez
-   klíče a MCP `tools/list` + `unknown_folder` bez zápisu. Potom klíč přes ARM
-   zapíše do connection konektoru a stejné MCP kontroly zopakuje přes gateway
-   (identitou operátora, která potřebuje přístupovou politiku na connection –
-   portál ji vytvoří autorovi konektoru). Mezi nasazením backendu a zápisem do
-   connection selhávají nahrávání z JJai se starým klíčem.
-   Bez `-RotateKey` zachová aktuálně připnutou verzi. Starou verzi klíče
-   zakaž v Key Vaultu (vyžaduje dočasný datový přístup, po použití ho odeber).
-   Spravovaný load balancer a veřejné IP prostředí jsou účtovány i po
-   škálování aplikace na nulu.
-5. Nový sandbox s konektorem (konektory nelze přidat existujícímu sandboxu):
-
-   ```powershell
-   az deployment group create -g rg-jjsandbox -n jjaihermes --template-file scripts/main.bicep --mode Incremental -o none
-   .\scripts\deploy.ps1 -MigrateFrom <UUID starého sandboxu>
-   ```
-
-## Pracovní soubory JJai
+## Pracovní soubory JJai a vestavěné skills Hermesu
 
 JJai si dokumenty připravuje jako pracovní soubory v trvalém workspace
-`/opt/data/workspace` a odtud je posílá na OneDrive. Zajišťuje to uživatelský
-plugin Hermesu `hermes/plugins/jjai-workspace` (image ho má v
-`/opt/jjai/plugins`, `start.sh` ho při každém startu nainstaluje do
-`/opt/data/plugins` a povolí):
+`/opt/data/workspace` (`terminal.cwd=/opt/data/workspace`, `HOME=/opt/data`).
+Nevyžaduje žádný vlastní Python plugin — naplno využívá vestavěné nástroje a
+skills Hermesu `0.23.6`:
 
-| Nástroj | Co dělá |
-|---|---|
-| `workspace_create_pdf` | Z jednoduchého Markdownu (nadpisy, odstavce, odrážky, číslované body, tabulky, tučné/kurzíva, odkazy) vytvoří A4 PDF s fonty DejaVu (česká diakritika), patičkou „Vytvořil asistent JJai · datum“, číslem strany, podpisem „— JJai“ a autorem `JJai` v metadatech. Existující soubor bez `overwrite` nepřepíše. |
-| `workspace_list_files` | Vypíše soubory ve workspace (cesta, velikost, čas změny). |
-| `send_file_to_onedrive` | Načte PDF z workspace (cesta musí zůstat uvnitř workspace, symlinky ven se odmítnou, jen `%PDF-`, max. 4 MiB), normalizuje alias složky („Elektřina“ → `elektrina`) a zavolá `upload_pdf` MCP konektoru přes `ctx.call_mcp`. Model tak base64 nikdy neskládá ani nekopíruje. |
-| `append_electricity_excel` | Připíše jeden řádek vytěžených údajů z faktury za elektřinu (**Časové období**, **Částka (Kč)**, **Spotřeba elektřiny (kWh)** + volitelně dodavatel, číslo faktury, splatnost, PDF soubor) do `faktury-elektrina.xlsx` ve schválené složce OneDrive (`elektrina`). Pokud soubor neexistuje, vytvoří nový sešit s českým záhlavím; pokud existuje, zachová původní řádky, doplní nový (s ETag ochranou, deduplikací a sanitizací proti Excel formula injection) a podepíše jej jako `JJai`. |
+- **Vestavěný `pdf` skill** (`pypdf` pro čtení PDF, `reportlab` s DejaVu fonty pro tvorbu českých PDF)
+- **Vestavěný `microsoft-office` skill** (`openpyxl`, `python-docx`, `python-pptx` pro Excel, Word a PowerPoint)
+- **Přímé MCP nástroje** `mcp__jjai_pdf__onedrive_*` pro procházení, vyhledávání, tvorbu složek a práci s malými textovými soubory
+- **Tenký CLI most `/usr/local/bin/jjai-onedrive`** (`upload` / `download` přes C# `jjai-email-trigger`) pro přenos binárních souborů (`.pdf`, `.xlsx`, `.docx`, obrázky) přímo mezi `/opt/data/workspace` a OneDrive MCP konektorem bez posílání base64 přes kontext LLM
 
-Plugin smí volat jen MCP server `jjai_pdf`
-(`plugins.entries.jjai-workspace.mcp_allowlist`). `terminal.cwd` ukazuje na
-workspace a gateway běží s `HOME=/opt/data`, takže i soubory z `execute_code`
-zůstávají ve workspace. Dřív zděděný `HOME=/root` způsoboval u `execute_code`
-chybu `Permission denied: '/root'`. Toolset `connections` (hostované
-konektory Nous) je vypnutý, aby model nehledal jiné OneDrive API.
-`SOUL.md` popisuje postup: vytvořit PDF ve workspace, odeslat ho
-`send_file_to_onedrive`, ohlásit, že to provedl JJai, připojit odkaz a podepsat
-se. Přímý pokyn uživatele s cílem (např. „nahraj ho na OneDrive do složky
-Elektrina“) je schválení pro tuto jednu akci. U jasného zadání JJai jedná podle
-nejpravděpodobnějšího významu a předpoklad uvede, místo aby se nejdřív ptal.
-Hermes nástroje pluginů a MCP odkládá za `tool_search` (`tools.tool_search`),
-takže je model na začátku nevidí a vyhledávání česky je nenajde. `SOUL.md`
-proto uvádí jejich přesná jména a pokyn načíst je přes `tool_describe`.
-Konverzace založené před touto změnou měly uložený `cwd` `/root`; v
-`state.db` byl přepsán na workspace.
-
-Příklad zadání: „Připrav PDF se seznamem státních svátků 2027 a nahraj ho na
-OneDrive do složky Elektrina.“
-
-Omezení: na OneDrive lze přes konektor ukládat jen PDF (do 4 MiB, base64 v MCP
-volání) a připisovat řádky faktur za elektřinu do `.xlsx` sešitu ve schválené
-složce (`append_electricity_excel`).
+Toolset `connections` (hostované konektory Nous) zůstává vypnutý, aby model
+nehledal cizí OneDrive API. `SOUL.md` uvádí přesná jména odložených MCP
+nástrojů (`tool_describe`) i použití `jjai-onedrive` a pravidlo podpisu `— JJai`.
 
 ## Probouzení sandboxu z osobního Outlook.com a fakturace elektřiny
 
 Automatické probouzení zajišťuje nativní **ACA Sandboxes Trigger** ve
-stávajícím Connector Namespace `jjsandbox-gr1-connectors-map-egg` bez nutnosti
-vytvářet nový sandbox:
+stávajícím Connector Namespace `jjsandbox-gr1-connectors-map-egg` (vnitřní
+Hermes cron nemůže probudit sandbox uspaný přes `Memory` auto-sleep):
 
 | Část | Soubor / Prostředek | Účel |
 |---|---|---|
 | Připojení Outlook.com | `outlook-personal` (`scripts/email-trigger.bicep`) | Spravovaný konektor `outlook` pro osobní účet Microsoft (jednorázové OAuth schválení přes `listConsentLinks`) |
 | RBAC | `Container Apps SandboxGroup Data Owner` na `jjsandbox-gr1` | Povoluje Managed Identity Connector Namespace probouzet sandbox přes `adcproxy.io` |
-| Trigger | `outlook-new-email` (`OnNewEmailV2`, `Inbox`, `includeAttachments=true`) | Kontroluje schránku každých 60 minut (výchozí parametr `pollIntervalMinutes`) a posílá `@triggerBody()` na port `9121` |
+| Trigger | `outlook-new-email` (`OnNewEmailV2`, `Inbox`, `includeAttachments=true`) | Kontroluje schránku každých 60 minut a posílá `@triggerBody()` na port `9121` |
 | Port `9121` | `scripts/setup-outlook-trigger.ps1` | Druhý `OnDemand` port zabezpečený výhradně přes Entra ID (`anonymous: false`) jen pro Managed Identity Connector Namespace |
-| Receiver v sandboxu | `trigger/` → `/opt/jjai/jjai-email-trigger` (C# .NET 10 single-file binárka spouštěná v `hermes/start.sh`) | Deduplikuje zprávy (`.processed.json`), ukládá ověřené PDF přílohy (`%PDF-`, ≤ 4 MiB) do `/opt/data/workspace/inbox/<run>/`, extrahuje text přes `UglyToad.PdfPig`, ohraničuje nedůvěryhodný obsah proti prompt-injection a spouští Hermes se skillem `electricity-billing` |
-| Skill JJai | `hermes/skills/electricity-billing/SKILL.md` | Rozezná e-maily o fakturaci elektřiny, zpracuje českou analýzu, nahraje PDF přílohy do OneDrive (`elektrina`) přes `send_file_to_onedrive` a doplní vytěžená data (časové období, částka, spotřeba v kWh) do `faktury-elektrina.xlsx` přes `append_electricity_excel` s podpisem `— JJai` |
+| Receiver v sandboxu | `trigger/` → `/opt/jjai/jjai-email-trigger` (tenká C# .NET 10 single-file binárka) | Deduplikuje zprávy (`.processed.json`), ukládá ověřené PDF přílohy (`%PDF-`, ≤ 4 MiB) do `/opt/data/workspace/inbox/<run>/`, ohraničuje nedůvěryhodný obsah proti prompt-injection, spouští Hermes se skillem `electricity-billing` a zakládá nepřečtené chaty v Hermes Web UI (`/opt/data/state.db`) |
+| Skill JJai | `hermes/skills/electricity-billing/SKILL.md` | Pomocí vestavěných Hermes skills `pdf` (`pypdf`) a `microsoft-office` (`openpyxl`) analyzuje e-maily o fakturaci elektřiny, archivuje PDF přílohy přes `jjai-onedrive upload` a doplní vytěžená data (časové období, částka, spotřeba v kWh) do `faktury-elektrina.xlsx` s podpisem `— JJai` |
 
 Nasazení do existujícího sandboxu:
 

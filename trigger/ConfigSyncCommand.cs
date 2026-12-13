@@ -140,23 +140,25 @@ public static partial class ConfigSyncCommand
         if (servers.Children.Count > 0 || hadServers)
             SetChild(root, "mcp_servers", servers);
 
-        // Enforce settings JJai depends on across reboots.
+        // Enforce settings JJai depends on across reboots:
+        // keep built-in terminal and file toolsets enabled (for built-in pdf / microsoft-office skills),
+        // keep connections disabled, and remove legacy jjai-workspace plugin entries.
         var agent = EnsureMapping(root, "agent");
-        var disabledToolsets = ReadStringList(agent, "disabled_toolsets");
-        foreach (var required in new[] { "terminal", "file", "connections" })
-        {
-            if (!disabledToolsets.Contains(required, StringComparer.Ordinal))
-                disabledToolsets.Add(required);
-        }
+        var disabledToolsets = ReadStringList(agent, "disabled_toolsets")
+            .Where(t => !string.Equals(t, "terminal", StringComparison.Ordinal) &&
+                        !string.Equals(t, "file", StringComparison.Ordinal))
+            .ToList();
+        if (!disabledToolsets.Contains("connections", StringComparer.Ordinal))
+            disabledToolsets.Add("connections");
         SetStringList(agent, "disabled_toolsets", disabledToolsets);
 
         var terminal = EnsureMapping(root, "terminal");
         SetChild(terminal, "cwd", new YamlScalarNode(workspacePath));
 
         var plugins = EnsureMapping(root, "plugins");
-        var enabledPlugins = ReadStringList(plugins, "enabled");
-        if (!enabledPlugins.Contains("jjai-workspace", StringComparer.Ordinal))
-            enabledPlugins.Add("jjai-workspace");
+        var enabledPlugins = ReadStringList(plugins, "enabled")
+            .Where(n => !string.Equals(n, "jjai-workspace", StringComparison.Ordinal))
+            .ToList();
         SetStringList(plugins, "enabled", enabledPlugins);
 
         var disabledPlugins = ReadStringList(plugins, "disabled")
@@ -164,9 +166,8 @@ public static partial class ConfigSyncCommand
             .ToList();
         SetStringList(plugins, "disabled", disabledPlugins);
 
-        var entries = EnsureMapping(plugins, "entries");
-        var jjaiEntry = EnsureMapping(entries, "jjai-workspace");
-        SetStringList(jjaiEntry, "mcp_allowlist", ["jjai_pdf"]);
+        if (TryGetMapping(plugins, "entries", out var entries) && entries is not null)
+            RemoveChild(entries, "jjai-workspace");
 
         var after = SerializeYaml(stream);
         if (string.Equals(before, after, StringComparison.Ordinal))
@@ -245,6 +246,21 @@ public static partial class ConfigSyncCommand
             parent.Children[existingKey] = value;
         else
             parent.Add(key, value);
+    }
+
+    private static void RemoveChild(YamlMappingNode parent, string key)
+    {
+        YamlNode? existingKey = null;
+        foreach (var kv in parent.Children)
+        {
+            if (kv.Key is YamlScalarNode s && string.Equals(s.Value, key, StringComparison.Ordinal))
+            {
+                existingKey = kv.Key;
+                break;
+            }
+        }
+        if (existingKey is not null)
+            parent.Children.Remove(existingKey);
     }
 
     private static List<string> ReadStringList(YamlMappingNode parent, string key)

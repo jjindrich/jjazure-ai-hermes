@@ -6,7 +6,7 @@ using var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = fals
 if (args is ["setup", .. var setupArgs])
     return await OneDriveSetup.RunAsync(setupArgs, http);
 
-UploaderProvider? local = null;
+OneDriveClientProvider? local = null;
 if (args is ["local", .. var localArgs])
 {
     local = await OneDriveSetup.ConnectLocalAsync(localArgs, http);
@@ -18,34 +18,30 @@ var builder = WebApplication.CreateSlimBuilder(args);
 builder.Services.AddSingleton(http);
 if (local is null)
 {
-    builder.Services.AddSingleton<UploaderProvider>();
+    builder.Services.AddSingleton<OneDriveClientProvider>();
 }
 else
 {
     builder.Services.AddSingleton(local);
     builder.WebHost.UseUrls("http://127.0.0.1:5080");
 }
-builder.Services.AddSingleton<UploadPdf>();
+builder.Services.AddSingleton<OneDriveService>();
 builder.Services.AddMcpServer(options =>
     {
-        options.ServerInfo = new() { Name = "jjai-pdf-upload", Version = "2.0.0" };
-        options.ServerInstructions = PdfTools.Instructions;
+        options.ServerInfo = new() { Name = "jjai-onedrive", Version = "3.0.0" };
+        options.ServerInstructions = OneDriveTools.Instructions;
     })
     .WithHttpTransport(options => options.Stateless = true)
-    .WithTools<PdfTools>();
+    .WithTools<OneDriveTools>();
 
 await using var app = builder.Build();
 app.MapGet("/healthz", () => Results.NoContent());
-app.MapPost("/api/uploadPdf", (HttpRequest request, UploadPdf upload, CancellationToken cancellation) =>
-    upload.RunAsync(request, cancellation));
-app.MapPost("/api/appendElectricityExcel", (HttpRequest request, UploadPdf upload, CancellationToken cancellation) =>
-    upload.RunAppendExcelAsync(request, cancellation));
-// Every MCP request (initialize, tools/list, tools/call) needs the same key as the REST route.
+// Every MCP request (initialize, tools/list, tools/call) requires the configured connector API key.
 app.UseWhen(context => context.Request.Path.StartsWithSegments("/mcp"), mcp => mcp.Use(async (context, next) =>
 {
-    if (context.RequestServices.GetRequiredService<UploadPdf>().Authenticate(context.Request) is { } rejected)
+    if (context.RequestServices.GetRequiredService<OneDriveService>().Authenticate(context.Request) is { } rejected)
     {
-        await UploadPdf.Respond(rejected).ExecuteAsync(context);
+        await OneDriveService.Respond(rejected).ExecuteAsync(context);
         return;
     }
     await next(context);

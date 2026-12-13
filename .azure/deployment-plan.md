@@ -2,6 +2,72 @@
 
 > **Status:** Deployed
 
+## General Personal OneDrive MCP connector & Hermes built-in simplification revision
+
+> **Revision status:** Deployed & live-verified (`2026-04-20` UTC) — generalized OneDrive MCP connector (`jjai-onedrive` v3.0.0) deployed to `jjai-pdf-upload` (`jjai-pdf-upload--0000004`, `https://jjai-pdf-upload.blackhill-c2fba916.germanywestcentral.azurecontainerapps.io`) and simplified Hermes sandbox deployed to `c67a82bf-c4e4-41b1-8fba-ccf3af1841c6` (`https://c67a82bf-c4e4-41b1-8fba-ccf3af1841c6--9120.swedencentral.adcproxy.io`).
+
+### 1. Mode & Azure Context
+- **Mode:** MODIFY both existing deployments in place:
+  1. Generalized Personal OneDrive MCP backend (`jjai-pdf-upload` on ACA Consumption in `germanywestcentral`, ACR `acrjjaipdf...`, Key Vault `kv-jjaipdf...`, MCP Connector `jjai-pdf` in `jjsandbox-gr1-connectors-map-egg`) via `scripts/deploy-pdf-upload.ps1`.
+  2. Simplified Hermes sandbox (`c67a82bf-c4e4-41b1-8fba-ccf3af1841c6` in `rg-jjsandbox`, `swedencentral`) via `scripts/deploy.ps1 -SandboxId c67a82bf-c4e4-41b1-8fba-ccf3af1841c6`.
+- **Subscription / RG / Regions:** `80214fc0-7aff-43b6-bbff-cf81a36cbb10` / `rg-jjsandbox` / `swedencentral` (sandbox, ACR, KV) & `germanywestcentral` (ACA Consumption OneDrive connector).
+- **Recipe:** Existing resource-group Bicep (`scripts/pdf-upload.bicep`, `scripts/main.bicep`, `scripts/email-trigger.bicep`) + `scripts/deploy-pdf-upload.ps1` + `scripts/deploy.ps1`.
+
+### 2. Target Architecture
+- **Generalized Personal OneDrive MCP Connector (`connectors/`):**
+  - Remove folder allowlist (`folders.json`), PDF-only restrictions (`PdfUploader.cs`), and server-side Excel code (`ExcelAppender.cs`, `ClosedXML` NuGet package).
+  - Replace with `OneDriveClient.cs`, `OneDriveTools.cs`, and `OneDriveService.cs` supporting **any folder** and **any file** on personal OneDrive (up to 4 MiB simple Graph PUT/GET, non-destructive — no delete tool):
+    - `onedrive_list_items(path?, top?)`
+    - `onedrive_create_folder(path)` (supports nested paths, idempotent)
+    - `onedrive_download_file(path, encoding?)` (safe 302 redirect without leaking Graph Bearer token, base64 or utf8)
+    - `onedrive_upload_file(path, contentBase64?, contentText?, overwrite?, contentType?)` (default `overwrite=false`, auto JJai signature in item description)
+    - `onedrive_search_files(query, top?)`
+  - Preserve existing API-key authentication (`X-JJai-Upload-Key` / Key Vault), MCP endpoint `/mcp`, `/healthz`, and ACA MCP Connector `jjai-pdf` (zero sandbox migration needed).
+- **Hermes built-in PDF/Excel tools & plugin removal (`hermes/`):**
+  - Re-enable Hermes built-in `terminal` and `file` toolsets in `hermes/config.yaml` (keeping only `connections` disabled), allowing JJai to use Hermes's bundled `pdf` (`pypdf`, `reportlab`) and `microsoft-office` (`openpyxl`, `python-docx`, `python-pptx`) skills natively.
+  - Delete the custom Python plugin `hermes/plugins/jjai-workspace/` completely (zero custom Python code left in repo).
+  - Update `hermes/SOUL.md`, `hermes/skills/electricity-billing/SKILL.md`, `hermes/start.sh`, `hermes/Dockerfile`, and `scripts/deploy.ps1`.
+- **Thin C# Email Trigger & Binary OneDrive MCP CLI (`trigger/`):**
+  - Remove `PDFsharp-MigraDoc`, `PdfPig`, `WorkspacePdfBuilder.cs`, and `WorkspaceCommands.cs` from `trigger/JJai.EmailTrigger.csproj`.
+  - Keep only:
+    1. Minimal HTTP trigger receiver (`POST /trigger`, `GET /health`) saving attachments into `/opt/data/workspace/inbox/`, running `hermes chat -s electricity-billing`, and posting unread Web UI chat notifications (`Microsoft.Data.Sqlite`).
+    2. `sync-config` (`YamlDotNet`) syncing ACA MCP connectors into `/opt/data/config.yaml`, re-enabling `terminal`/`file`, and removing obsolete `jjai-workspace`.
+    3. `probe-mcp` and thin `onedrive upload|download` CLI subcommands (`jjai-onedrive` symlink) talking MCP JSON-RPC to the ACA `jjai-pdf` connector so binary `.pdf`/`.xlsx` files transfer directly between disk and OneDrive without passing base64 through LLM context.
+
+### Section 7: Validation Proof (General Personal OneDrive MCP connector & Hermes built-in simplification revision)
+- All validation checks pass (`2026-04-20` UTC):
+  - [x] Recipe & Bicep syntax/lint:
+    - `az bicep lint --file scripts\pdf-upload.bicep` → 0 errors, 0 warnings.
+    - `az bicep lint --file scripts\main.bicep` → 0 errors (expected `BCP081` preview type warning on `Microsoft.App/sandboxGroups@2026-02-01-preview`).
+  - [x] .NET 10 unit tests & builds:
+    - `dotnet test connectors.tests\JJai.PdfUpload.Tests.csproj --nologo` → **18/18 passed**, 0 warnings.
+    - `dotnet test trigger.tests\JJai.EmailTrigger.Tests.csproj --nologo` → **11/11 passed**, 0 warnings.
+    - `dotnet build connectors\JJai.PdfUpload.csproj -c Release --nologo` → succeeded (0 warnings, 0 errors).
+    - `dotnet publish trigger\JJai.EmailTrigger.csproj -c Release -r linux-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true` → succeeded (`jjai-email-trigger`, 50.29 MB).
+  - [x] PowerShell script AST validation:
+    - `scripts\deploy.ps1`, `scripts\deploy-pdf-upload.ps1`, `scripts\test-pdf-upload-local.ps1` → 0 parse errors.
+  - [x] Static RBAC & Azure deployment preflight (`80214fc0-7aff-43b6-bbff-cf81a36cbb10` / `rg-jjsandbox`):
+    - Verified `AcrPull`, `Key Vault Secrets Officer` (`scripts/pdf-upload.bicep`), and `Container Apps SandboxGroup Data Owner` (`scripts/email-trigger.bicep`).
+    - Verified `jjai-pdf-app-gwc` (`Succeeded`) and `jjaihermes` (`Succeeded`, group `jjsandbox-gr1`).
+
+### Section 8: Deployment & Live Verification Proof (`2026-04-20` UTC)
+- [x] `pwsh -NoProfile -File .\scripts\deploy-pdf-upload.ps1`:
+  - Built & pushed image to ACR `acrjjaipdffiv6psfk5vqje`, deployed revision `jjai-pdf-upload--0000004` (`https://jjai-pdf-upload.blackhill-c2fba916.germanywestcentral.azurecontainerapps.io`).
+  - Verified live ACA MCP Connector `jjai-pdf` (`https://app-19.swedencentral.logic.azure.com/api/connectorGateways/ee91c438f5574c499ca5a56fe3e15c16/mcpServerConfigs/jjai-pdf/mcp`): exposes `onedrive_list_items`, `onedrive_search_files`, `onedrive_create_folder`, `onedrive_upload_file`, `onedrive_download_file`; rejected path traversal without writing to OneDrive.
+- [x] `pwsh -NoProfile -File .\scripts\deploy.ps1 -SandboxId c67a82bf-c4e4-41b1-8fba-ccf3af1841c6`:
+  - Uploaded simplified `jjai-email-trigger` binary, `config.yaml`, `SOUL.md`, `electricity-billing/SKILL.md`, `start.sh`; removed `/opt/data/plugins/jjai-workspace` and `/opt/jjai/plugins/jjai-workspace`; installed `/usr/local/bin/jjai-onedrive`.
+  - Verified `probe-mcp`: `MCP connector jjai-pdf: jjai-onedrive`.
+- [x] Live sandbox & public HTTPS verification:
+  - `127.0.0.1:9121/health` → `{"status":"ok","service":"jjai-email-trigger"}`.
+  - `127.0.0.1:9120/api/status` & `https://c67a82bf-c4e4-41b1-8fba-ccf3af1841c6--9120.swedencentral.adcproxy.io/api/status` → `overall: ok` (Hermes `0.23.6`, gateway running, platforms connected).
+  - `/opt/data/config.yaml` → `disabled_toolsets: [connections]` (`terminal` & `file` enabled), `terminal.cwd: /opt/data/workspace`, `jjai_pdf` MCP configured, `jjai-workspace` removed.
+  - End-to-end read-only OneDrive + Hermes `openpyxl` check as user `hermes`: `jjai-onedrive download "Test/Elektrina/faktury-elektrina.xlsx" ".verify-excel-check.xlsx"` succeeded (7,169 bytes) and `/opt/hermes/.venv/bin/python` `openpyxl` read `Faktury elektřina` (`rows=2, cols=9`); temporary file cleaned up.
+- [x] Live RBAC verification (`az role assignment list --assignee d464bce8-e504-4c8e-b2b5-d02cb82088f5 --all`):
+  - `AcrPull` scoped to `acrjjaipdffiv6psfk5vqje`.
+  - `Key Vault Secrets Officer` scoped to `kv-jjaipdf-fiv6psfk5vqje`.
+
+---
+
 ## Python to C# (.NET 10) refactoring revision
 
 > **Revision status:** Deployed & live-verified (`2026-12-12T21:48:00Z`) — approved Variant A (maximum C#) + removed obsolete Python files (`hermes/email_trigger.py`, `tests/test_email_trigger.py`) + deployed to sandbox `c67a82bf-c4e4-41b1-8fba-ccf3af1841c6` (`https://c67a82bf-c4e4-41b1-8fba-ccf3af1841c6--9120.swedencentral.adcproxy.io`). Verified `127.0.0.1:9121/health` (`jjai-email-trigger`), `127.0.0.1:9120/api/status` + public HTTPS `overall: ok`, C# MCP connector probe (`jjai-pdf: jjai-pdf-upload`), C# Czech PDF generation (`PDFsharp-MigraDoc`) & ICU-free folder alias normalization (`Elektřina` → `elektrina`), and Hermes thin plugin loader shim (`jjai-workspace`).

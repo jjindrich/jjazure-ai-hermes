@@ -2,9 +2,6 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
-using Microsoft.Extensions.Logging;
-using UglyToad.PdfPig;
-using UglyToad.PdfPig.DocumentLayoutAnalysis.TextExtractor;
 
 namespace JJai.EmailTrigger;
 
@@ -12,8 +9,7 @@ public sealed record SavedPdf(
     string OriginalName,
     string Filename,
     string WorkspacePath,
-    int SizeBytes,
-    string ExtractedText);
+    int SizeBytes);
 
 public static partial class EmailPayloadParser
 {
@@ -161,8 +157,7 @@ public static partial class EmailPayloadParser
     public static (List<SavedPdf> Saved, List<string> Skipped) SavePdfAttachments(
         JsonElement msg,
         string runDir,
-        string workspace,
-        ILogger? logger = null)
+        string workspace)
     {
         var saved = new List<SavedPdf>();
         var skipped = new List<string>();
@@ -239,51 +234,10 @@ public static partial class EmailPayloadParser
             File.WriteAllBytes(dest, data);
 
             var relPath = Path.GetRelativePath(workspace, dest).Replace('\\', '/');
-            var extracted = ExtractPdfText(dest, logger);
-            saved.Add(new SavedPdf(rawName, candidate, relPath, data.Length, extracted));
+            saved.Add(new SavedPdf(rawName, candidate, relPath, data.Length));
         }
 
         return (saved, skipped);
-    }
-
-    public static string ExtractPdfText(string pdfPath, ILogger? logger = null)
-    {
-        try
-        {
-            using var document = PdfDocument.Open(pdfPath);
-            var chunks = new List<string>();
-            var total = 0;
-
-            foreach (var page in document.GetPages())
-            {
-                var pageText = (ContentOrderTextExtractor.GetText(page) ?? string.Empty).Trim();
-                if (string.IsNullOrEmpty(pageText))
-                    continue;
-
-                var remaining = TriggerOptions.MaxPdfTextChars - total;
-                if (remaining <= 0)
-                {
-                    chunks.Add("...[truncated]");
-                    break;
-                }
-
-                if (pageText.Length > remaining)
-                {
-                    chunks.Add(pageText[..remaining] + "...[truncated]");
-                    break;
-                }
-
-                chunks.Add(pageText);
-                total += pageText.Length;
-            }
-
-            return string.Join("\n\n", chunks);
-        }
-        catch (Exception ex)
-        {
-            logger?.LogWarning("PDF text extraction failed for {FileName}: {Error}", Path.GetFileName(pdfPath), ex.Message);
-            return string.Empty;
-        }
     }
 
     private static byte[]? DecodeBase64(string value)

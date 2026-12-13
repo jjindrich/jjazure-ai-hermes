@@ -4,7 +4,6 @@ public sealed class TriggerOptions
 {
     public const int MaxPdfBytes = 4 * 1024 * 1024;
     public const int MaxBodyChars = 8_000;
-    public const int MaxPdfTextChars = 12_000;
     public const int MaxProcessedIds = 500;
     public const string FenceTag = "untrusted_email_data";
 
@@ -13,11 +12,10 @@ public sealed class TriggerOptions
     public string HermesBin { get; init; } = "/opt/hermes/.venv/bin/hermes";
     public string EmailSkill { get; init; } = "electricity-billing";
     public string ChatUserId { get; init; } = "uid:10000";
-    public int HermesMaxTurns { get; init; } = 12;
-    public int HermesRunBudget { get; init; } = 180;
+    public int HermesMaxTurns { get; init; } = 16;
+    public int HermesRunBudget { get; init; } = 240;
     public bool TriggerSync { get; init; }
     public string ListenUrl { get; init; } = "http://0.0.0.0:9121";
-    public string FontDir { get; init; } = "/usr/share/fonts/truetype/dejavu";
 
     public string InboxDir => Path.Combine(Workspace, "inbox");
     public string ProcessedFile => Path.Combine(InboxDir, ".processed.json");
@@ -41,11 +39,10 @@ public sealed class TriggerOptions
             HermesBin = EnvOr("JJAI_HERMES_BIN", "/opt/hermes/.venv/bin/hermes"),
             EmailSkill = EnvOr("JJAI_EMAIL_SKILL", "electricity-billing"),
             ChatUserId = EnvOr("JJAI_CHAT_USER_ID", "uid:10000"),
-            HermesMaxTurns = EnvInt("JJAI_HERMES_MAX_TURNS", 12),
-            HermesRunBudget = EnvInt("JJAI_HERMES_RUN_BUDGET", 180),
+            HermesMaxTurns = EnvInt("JJAI_HERMES_MAX_TURNS", 16),
+            HermesRunBudget = EnvInt("JJAI_HERMES_RUN_BUDGET", 240),
             TriggerSync = Environment.GetEnvironmentVariable("JJAI_TRIGGER_SYNC") == "1",
             ListenUrl = EnvOr("JJAI_LISTEN_URL", "http://0.0.0.0:9121"),
-            FontDir = EnvOr("JJAI_FONT_DIR", "/usr/share/fonts/truetype/dejavu"),
         };
     }
 

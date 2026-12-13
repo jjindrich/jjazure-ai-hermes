@@ -98,14 +98,15 @@ function Invoke-Mcp([string]$Method, [hashtable]$Params, [hashtable]$Auth, [stri
     $data = ($text -split "`n" | Where-Object { $_ -like 'data:*' } | ForEach-Object { $_.Substring(5).Trim() }) -join ''
     [pscustomobject]@{ Status = [int]$response.StatusCode; Body = ($data ? $data : $text) | ConvertFrom-Json -ErrorAction SilentlyContinue }
 }
-# No OneDrive write: an unapproved folder is rejected before any Graph call.
+# No OneDrive write: an invalid path traversal is rejected before any Graph call.
 function Test-Mcp([hashtable]$Auth, [string]$Url) {
+    $expectedTools = @('onedrive_list_items', 'onedrive_create_folder', 'onedrive_download_file', 'onedrive_upload_file', 'onedrive_search_files')
     for ($attempt = 1; $attempt -le 12; $attempt++) {
         $name = (Invoke-Mcp 'initialize' $init $Auth $Url).Body.result.serverInfo.name
         $tools = @((Invoke-Mcp 'tools/list' @{} $Auth $Url).Body.result.tools.name)
-        $denied = (Invoke-Mcp 'tools/call' @{ name = 'upload_pdf'; arguments = @{ folder = 'neschvaleno'; filename = 'probe.pdf'; contentBase64 = 'JVBERi0xLjQKJSVFT0YK' } } $Auth $Url).Body.result
-        if ($name -eq 'jjai-pdf-upload' -and 'upload_pdf' -in $tools -and 'append_electricity_excel' -in $tools -and 'list_pdf_folders' -in $tools -and
-            $denied.isError -and $denied.content[0].text -like '*unknown_folder*') { return $tools }
+        $denied = (Invoke-Mcp 'tools/call' @{ name = 'onedrive_upload_file'; arguments = @{ path = '../probe.txt'; contentText = 'probe' } } $Auth $Url).Body.result
+        $hasAll = ($expectedTools | Where-Object { $_ -notin $tools }).Count -eq 0
+        if ($name -eq 'jjai-onedrive' -and $hasAll -and $denied.isError -and $denied.content[0].text -like '*invalid_path*') { return $tools }
         Start-Sleep 10
     }
     throw "MCP verification failed for $Url."
@@ -137,5 +138,5 @@ $key = $null
 # The operator needs an access policy on the connection (the portal creates one for the connector's creator).
 $gatewayToken = az account get-access-token --subscription $Subscription --scope https://apihub.azure.com/.default --query accessToken -o tsv
 $tools = Test-Mcp @{ Authorization = "Bearer $gatewayToken" } $mcpConfig.properties.mcpEndpointUrl
-Write-Host "MCP connector $McpServerConfig verified: $($tools -join ', '); unapproved folder rejected without a OneDrive write."
+Write-Host "MCP connector $McpServerConfig verified: $($tools -join ', '); invalid path rejected without a OneDrive write."
 Write-Output $mcpConfig.properties.mcpEndpointUrl

@@ -25,7 +25,7 @@ internal static class OneDriveSetup
 
         return await WithCancelKeyAsync(async cancellation =>
         {
-            var (refreshToken, folders) = await ConnectAsync(clientId, http, cancellation);
+            var refreshToken = await ConnectAsync(clientId, http, cancellation);
             var arm = await new AzureCliCredential().GetTokenAsync(
                 new TokenRequestContext(["https://management.azure.com/.default"]), cancellation);
             using var write = new HttpRequestMessage(HttpMethod.Put,
@@ -37,13 +37,13 @@ internal static class OneDriveSetup
             using var saved = await http.SendAsync(write, cancellation);
             if (!saved.IsSuccessStatusCode)
                 throw new InvalidOperationException($"Key Vault secret provisioning failed: HTTP {(int)saved.StatusCode}");
-            Console.WriteLine(JsonSerializer.Serialize(folders));
+            Console.WriteLine("OneDrive refresh token stored in Key Vault.");
             return (int?)0;
         }) ?? 1;
     }
 
     // Signs in with device code and returns a provider whose refresh token lives only in memory.
-    internal static async Task<UploaderProvider?> ConnectLocalAsync(string[] args, HttpClient http)
+    internal static async Task<OneDriveClientProvider?> ConnectLocalAsync(string[] args, HttpClient http)
     {
         if (args is not [var clientId] || !Guid.TryParseExact(clientId, "D", out _))
         {
@@ -53,10 +53,10 @@ internal static class OneDriveSetup
 
         return await WithCancelKeyAsync(async cancellation =>
         {
-            var (refreshToken, folders) = await ConnectAsync(clientId, http, cancellation);
-            Console.Error.WriteLine($"OneDrive connected; approved folders: {string.Join(", ", folders.Keys)}");
+            var refreshToken = await ConnectAsync(clientId, http, cancellation);
+            Console.Error.WriteLine("OneDrive connected (general access to personal OneDrive).");
             var tokens = new OneDriveTokenSource(http, clientId, new MemoryRefreshTokenStore(refreshToken));
-            return new UploaderProvider(() => new PdfUploader(folders, tokens.GetTokenAsync, http));
+            return new OneDriveClientProvider(() => new OneDriveClient(tokens.GetTokenAsync, http));
         });
     }
 
@@ -85,38 +85,20 @@ internal static class OneDriveSetup
         }
     }
 
-    private static async Task<(string RefreshToken, IReadOnlyDictionary<string, string> Folders)> ConnectAsync(
+    private static async Task<string> ConnectAsync(
         string clientId, HttpClient http, CancellationToken cancellation)
     {
-        var paths = JsonSerializer.Deserialize<Dictionary<string, string>>(
-            await File.ReadAllTextAsync("folders.json", cancellation));
-        if (paths is null || paths.Count == 0) throw new InvalidOperationException("No configured folders");
-
         var account = await SignInAsync(clientId, http, cancellation);
         var accessToken = OneDriveOAuth.Require(account, "access_token");
         var refreshToken = OneDriveOAuth.Require(account, "refresh_token");
-        var ids = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (var (alias, path) in paths)
-        {
-            var segments = path is not null && path.StartsWith('/') ? path[1..].Split('/') : [];
-            if (segments.Length == 0 || segments.Any(s => s is "" or "." or ".."))
-                throw new InvalidOperationException($"Invalid folder path for {alias}");
 
-            var encoded = string.Join('/', segments.Select(Uri.EscapeDataString));
-            using var request = new HttpRequestMessage(HttpMethod.Get,
-                $"{PdfUploader.Graph}/me/drive/root:/{encoded}?$select=id,folder");
-            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
-            using var response = await http.SendAsync(request, cancellation);
-            if (!response.IsSuccessStatusCode)
-                throw new InvalidOperationException($"Cannot resolve folder {alias}: HTTP {(int)response.StatusCode}");
-            var item = await response.Content.ReadFromJsonAsync<JsonElement>(cancellation);
-            if (!item.TryGetProperty("folder", out var facet) || facet.ValueKind != JsonValueKind.Object ||
-                PdfUploader.ReadString(item, "id") is not { Length: > 0 } id)
-                throw new InvalidOperationException($"{alias} is not an existing OneDrive folder");
-            ids.Add(alias, id);
-        }
+        using var verify = new HttpRequestMessage(HttpMethod.Get, $"{OneDriveClient.Graph}/me/drive?$select=id,driveType");
+        verify.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
+        using var response = await http.SendAsync(verify, cancellation);
+        if (!response.IsSuccessStatusCode)
+            throw new InvalidOperationException($"Cannot access personal OneDrive: HTTP {(int)response.StatusCode}");
 
-        return (refreshToken, PdfUploader.ParseFolders(JsonSerializer.Serialize(ids)));
+        return refreshToken;
     }
 
     private static async Task<JsonElement> SignInAsync(string clientId, HttpClient http, CancellationToken cancellation)

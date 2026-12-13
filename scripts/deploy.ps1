@@ -60,8 +60,7 @@ $archive = $null
 $context = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) "jjai-build-$([guid]::NewGuid())")
 $publishDir = $null
 $inputs = 'Dockerfile', 'config.yaml', 'SOUL.md', 'SKILL.md', 'start.sh',
-    'skills/electricity-billing/SKILL.md',
-    'plugins/jjai-workspace/plugin.yaml', 'plugins/jjai-workspace/__init__.py'
+    'skills/electricity-billing/SKILL.md'
 $repoRoot = Join-Path $PSScriptRoot '..'
 $hermes = Join-Path $repoRoot 'hermes'
 $triggerSrc = Join-Path $repoRoot 'trigger'
@@ -231,10 +230,9 @@ install -d -m 755 /opt/jjai/skills/electricity-billing /opt/hermes/skills/produc
 sed 's/\r`$//' jjai-update-skills__electricity-billing__SKILL.md > /opt/jjai/skills/electricity-billing/SKILL.md
 install -m 644 /opt/jjai/skills/electricity-billing/SKILL.md /opt/hermes/skills/productivity/electricity-billing/SKILL.md
 install -o hermes -g hermes -m 600 jjai-update-SOUL.md /opt/data/SOUL.md
-install -d -m 755 /opt/jjai/plugins/jjai-workspace
-for f in plugin.yaml __init__.py; do sed 's/\r`$//' jjai-update-plugins__jjai-workspace__`$f > /opt/jjai/plugins/jjai-workspace/`$f; done
-chmod 644 /opt/jjai/plugins/jjai-workspace/*
-rm -rf jjai-update-* /opt/jjai/config.yaml /opt/jjai/SOUL.md /opt/data/.jjai-volume-ready /opt/data/.jjai-configured
+printf '#!/bin/sh\nexport DOTNET_BUNDLE_EXTRACT_BASE_DIR="`${HERMES_HOME:-/opt/data}/.dotnet-extract"\nexec /opt/jjai/jjai-email-trigger onedrive "`$@"\n' > /usr/local/bin/jjai-onedrive
+chmod 755 /usr/local/bin/jjai-onedrive
+rm -rf jjai-update-* /opt/jjai/plugins/jjai-workspace /opt/data/plugins/jjai-workspace /opt/jjai/config.yaml /opt/jjai/SOUL.md /opt/data/.jjai-volume-ready /opt/data/.jjai-configured
 pkill -TERM -f '[u]vicorn.*email_trigger:app' || true
 pkill -TERM -f '[j]jai-email-trigger serve' || true
 pkill -TERM -f '[g]ateway run --no-supervise' || true

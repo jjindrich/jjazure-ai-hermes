@@ -227,7 +227,7 @@ public sealed class EmailTriggerTests : IDisposable
             sender: "fakturace@ppas.cz",
             subject: "Fw: Vyúčtování",
             receivedAt: "2026-12-12T20:17:56Z",
-            savedPdfs: [new SavedPdf("FAKTURA_1.pdf", "FAKTURA_1.pdf", "inbox/r/FAKTURA_1.pdf", 100, "")],
+            savedPdfs: [new SavedPdf("FAKTURA_1.pdf", "FAKTURA_1.pdf", "inbox/r/FAKTURA_1.pdf", 100)],
             output: "STATUS: ELECTRICITY_BILLING\nObdobí: 01.11.2026 – 30.11.2026\nČástka: 4 900,80 Kč\n— JJai");
 
         Assert.NotNull(sid);
@@ -270,12 +270,17 @@ public sealed class EmailTriggerTests : IDisposable
     }
 
     [Fact]
-    public void ConfigSync_MergesConnectorsAndIsIdempotent()
+    public void ConfigSync_MergesConnectorsEnablesBuiltinsAndDropsLegacyPlugin()
     {
         var configPath = Path.Combine(_tempRoot, "config.yaml");
         File.WriteAllText(configPath, """
             model:
               default: gpt-5
+            agent:
+              disabled_toolsets:
+                - terminal
+                - file
+                - connections
             mcp_servers:
               jjai_pdf:
                 url: https://old.example/mcp
@@ -284,8 +289,15 @@ public sealed class EmailTriggerTests : IDisposable
               custom_user:
                 url: https://keep.example/mcp
             plugins:
+              enabled:
+                - github-copilot
+                - jjai-workspace
               disabled:
                 - jjai-workspace
+              entries:
+                jjai-workspace:
+                  mcp_allowlist:
+                    - jjai_pdf
             """);
 
         var mcpJson = """
@@ -309,89 +321,33 @@ public sealed class EmailTriggerTests : IDisposable
         Assert.Contains("custom_user", updated);
         Assert.DoesNotContain("stale_gw", updated);
         Assert.DoesNotContain("https://old.example/mcp", updated);
-        Assert.Contains("jjai-workspace", updated);
-        Assert.Contains("mcp_allowlist", updated);
+        Assert.DoesNotContain("jjai-workspace", updated);
+        Assert.DoesNotContain("- terminal", updated);
+        Assert.DoesNotContain("- file", updated);
+        Assert.Contains("- connections", updated);
+        Assert.Contains("github-copilot", updated);
     }
 
     [Fact]
-    public void WorkspacePdfBuilder_CreatesCzechSignedPdf_RoundTripsWithPdfPig()
+    public void McpBridgeCommand_ResolvesUrlAndEnforcesWorkspaceContainment()
     {
-        var args = ParseJson(new
-        {
-            filename = "vylet-krkonose",
-            title = "Výlet do Krkonoš — Říjen",
-            content = "## Trasa\n\nPříliš žluťoučký kůň úpěl ďábelské ódy.\n\n- **Start:** Špindlerův Mlýn\n- *Cíl:* Sněžka (1 603 m)\n\n| Den | Trasa | Délka |\n|---|---|---|\n| 1 | Luční bouda | 14 km |\n\n[Mapa](https://mapy.cz)",
-            language = "cs",
-        });
+        var configPath = Path.Combine(_tempRoot, "config.yaml");
+        File.WriteAllText(configPath, """
+            mcp_servers:
+              jjai_pdf:
+                url: https://gw.example/api/connectorGateways/g/jjai-pdf
+            """);
 
-        var resultJson = WorkspaceCommands.CreatePdf(_options, args);
-        using var result = JsonDocument.Parse(resultJson);
-        Assert.True(result.RootElement.GetProperty("success").GetBoolean());
-        Assert.Equal("vylet-krkonose.pdf", result.RootElement.GetProperty("path").GetString());
-        Assert.Equal("JJai", result.RootElement.GetProperty("signed_by").GetString());
+        Assert.Equal(
+            "https://gw.example/api/connectorGateways/g/jjai-pdf",
+            McpBridgeCommand.ResolveOneDriveMcpUrl(configPath));
 
-        var pdfPath = result.RootElement.GetProperty("absolute_path").GetString()!;
-        Assert.True(File.Exists(pdfPath));
-        var extracted = EmailPayloadParser.ExtractPdfText(pdfPath);
-        Assert.Contains("Krkonoš", extracted);
-        Assert.Contains("Příliš žluťoučký kůň", extracted);
-        Assert.Contains("Luční bouda", extracted);
-        Assert.Contains("Vytvořil asistent JJai", extracted);
-        Assert.Contains("— JJai", extracted);
+        var inside = McpBridgeCommand.ResolveWorkspaceFile(_options.Workspace, "inbox/faktura.pdf");
+        Assert.NotNull(inside);
+        Assert.StartsWith(Path.GetFullPath(_options.Workspace), inside);
 
-        // Overwrite protection check
-        using var dup = JsonDocument.Parse(WorkspaceCommands.CreatePdf(_options, args));
-        Assert.False(dup.RootElement.GetProperty("success").GetBoolean());
-    }
-
-    [Fact]
-    public void WorkspaceCommands_ValidatesUploadExcelAndListing()
-    {
-        Assert.Equal("elektrina", WorkspaceCommands.FolderAlias("Elektřina"));
-        Assert.Equal("ucty-2026", WorkspaceCommands.FolderAlias("Účty 2026"));
-        Assert.Equal("vylety-cerven", WorkspaceCommands.FolderAlias("Výlety — Červen"));
-        Assert.Throws<ArgumentException>(() => WorkspaceCommands.ResolveInWorkspace(_options.Workspace, "../outside.pdf"));
-
-        var excelRes = WorkspaceCommands.ValidateExcel(ParseJson(new
-        {
-            folder = "Elektřina",
-            period = "01.11.2026 – 30.11.2026",
-            amount = "4 900,80",
-            consumptionKwh = 1232,
-            supplier = "Pražská plynárenská, a.s.",
-        }));
-        using var doc = JsonDocument.Parse(excelRes);
-        Assert.True(doc.RootElement.GetProperty("success").GetBoolean());
-        var excelArgs = doc.RootElement.GetProperty("arguments");
-        Assert.Equal("elektrina", excelArgs.GetProperty("folder").GetString());
-        Assert.Equal("faktury-elektrina.xlsx", excelArgs.GetProperty("filename").GetString());
-        Assert.Equal(4900.8, excelArgs.GetProperty("amount").GetDouble());
-        Assert.Equal(1232.0, excelArgs.GetProperty("consumptionKwh").GetDouble());
-
-        using var badExcel = JsonDocument.Parse(WorkspaceCommands.ValidateExcel(ParseJson(new
-        {
-            folder = "elektrina",
-            period = "2026",
-            amount = 100,
-            consumptionKwh = -5,
-        })));
-        Assert.False(badExcel.RootElement.GetProperty("success").GetBoolean());
-
-        File.WriteAllBytes(Path.Combine(_options.Workspace, "test.pdf"), Encoding.ASCII.GetBytes("%PDF-1.4\n%%EOF\n"));
-        File.WriteAllText(Path.Combine(_options.Workspace, ".hidden"), "secret");
-        using var listed = JsonDocument.Parse(WorkspaceCommands.ListFiles(_options));
-        var files = listed.RootElement.GetProperty("files");
-        Assert.Equal(1, files.GetArrayLength());
-        Assert.Equal("test.pdf", files[0].GetProperty("path").GetString());
-
-        using var upload = JsonDocument.Parse(WorkspaceCommands.PrepareUpload(_options, ParseJson(new
-        {
-            path = "test.pdf",
-            folder = "Elektřina",
-        })));
-        Assert.True(upload.RootElement.GetProperty("success").GetBoolean());
-        Assert.Equal("elektrina", upload.RootElement.GetProperty("folder").GetString());
-        Assert.Equal("test.pdf", upload.RootElement.GetProperty("filename").GetString());
+        Assert.Null(McpBridgeCommand.ResolveWorkspaceFile(_options.Workspace, "../outside.pdf"));
+        Assert.Null(McpBridgeCommand.ResolveWorkspaceFile(_options.Workspace, Path.Combine(_tempRoot, "secret.txt")));
     }
 
     [Fact]

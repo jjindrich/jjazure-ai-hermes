@@ -14,38 +14,16 @@ if (args.Length > 0 && args[0] != "serve" && !args[0].StartsWith('-'))
             }
             return ConfigSyncCommand.Run(args[1], args[2], args[3]);
 
-        case "workspace-create-pdf":
-        {
-            using var doc = ReadStdinJson();
-            Console.WriteLine(WorkspaceCommands.CreatePdf(options, doc.RootElement));
-            return 0;
-        }
-
-        case "workspace-list-files":
-            Console.WriteLine(WorkspaceCommands.ListFiles(options));
-            return 0;
-
-        case "workspace-prepare-upload":
-        {
-            using var doc = ReadStdinJson();
-            Console.WriteLine(WorkspaceCommands.PrepareUpload(options, doc.RootElement));
-            return 0;
-        }
-
-        case "workspace-validate-excel":
-        {
-            using var doc = ReadStdinJson();
-            Console.WriteLine(WorkspaceCommands.ValidateExcel(doc.RootElement));
-            return 0;
-        }
-
         case "probe-mcp":
             if (args.Length < 3)
             {
                 Console.Error.WriteLine("Usage: jjai-email-trigger probe-mcp <mcpConfigPath> <connectorName> [...]");
                 return 2;
             }
-            return await WorkspaceCommands.ProbeMcpAsync(args[1], args[2..]);
+            return await McpBridgeCommand.ProbeMcpAsync(args[1], args[2..]);
+
+        case "onedrive":
+            return await McpBridgeCommand.RunOneDriveAsync(options, args[1..]);
 
         default:
             Console.Error.WriteLine($"Unknown command: {args[0]}");
@@ -111,14 +89,6 @@ static async Task<IResult> HandleTriggerAsync(
         _ = Task.Run(() => processor.ProcessBatchAsync(pending));
         return Results.Json(new { status = "accepted", accepted = pending.Count, duplicates }, statusCode: 202);
     }
-}
-
-static JsonDocument ReadStdinJson()
-{
-    var raw = Console.In.ReadToEnd();
-    return string.IsNullOrWhiteSpace(raw)
-        ? JsonDocument.Parse("{}")
-        : JsonDocument.Parse(raw);
 }
 
 public partial class Program;

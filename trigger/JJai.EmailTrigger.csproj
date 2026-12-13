@@ -12,8 +12,6 @@
   <ItemGroup>
     <InternalsVisibleTo Include="JJai.EmailTrigger.Tests" />
     <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.5" />
-    <PackageReference Include="PdfPig" Version="0.1.16" />
-    <PackageReference Include="PDFsharp-MigraDoc" Version="6.2.4" />
     <PackageReference Include="SQLitePCLRaw.lib.e_sqlite3" Version="2.1.14" />
     <PackageReference Include="System.Security.Cryptography.Pkcs" Version="10.0.16" />
     <PackageReference Include="YamlDotNet" Version="16.3.0" />

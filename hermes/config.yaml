@@ -6,9 +6,10 @@ model:
     Copilot-Integration-Id: copilot-developer
 agent:
   max_turns: 20
-  # "connections" is Nous-hosted connector discovery; JJai's OneDrive connector is the jjai_pdf MCP server.
-  disabled_toolsets: [terminal, file, connections]
-# Working files (execute_code, jjai-workspace plugin) live in the persistent workspace, not in $HOME.
+  # "connections" is Nous-hosted connector discovery; JJai's personal OneDrive connector is the jjai_pdf MCP server.
+  # Built-in terminal and file toolsets stay enabled so Hermes's native pdf and microsoft-office skills work out of the box.
+  disabled_toolsets: [connections]
+# Working files (terminal, file, execute_code) live in the persistent workspace, not in $HOME.
 terminal:
   cwd: /opt/data/workspace
 delegation:
@@ -24,10 +25,7 @@ webapp:
   host: 0.0.0.0
   port: 9120
 plugins:
-  enabled: [github-copilot, jjai-workspace]
-  entries:
-    jjai-workspace:
-      mcp_allowlist: [jjai_pdf]
+  enabled: [github-copilot]
   auto_update_check_hours: 0
 updates:
   check: false

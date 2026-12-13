@@ -19,9 +19,9 @@ COPY skills/electricity-billing/SKILL.md /opt/hermes/skills/productivity/electri
 COPY skills/electricity-billing/SKILL.md /opt/jjai/skills/electricity-billing/SKILL.md
 COPY --from=trigger-build /out/jjai-email-trigger /opt/jjai/jjai-email-trigger
 COPY start.sh /opt/jjai/start.sh
-COPY plugins/jjai-workspace/plugin.yaml plugins/jjai-workspace/__init__.py /opt/jjai/plugins/jjai-workspace/
-RUN sed -i 's/\r$//' /opt/jjai/start.sh /opt/jjai/skills/electricity-billing/SKILL.md /opt/jjai/plugins/jjai-workspace/* && \
-    chmod 755 /opt/jjai/start.sh /opt/jjai/jjai-email-trigger && \
-    chmod -R a+rX /opt/jjai/plugins /opt/jjai/skills
+RUN sed -i 's/\r$//' /opt/jjai/start.sh /opt/jjai/skills/electricity-billing/SKILL.md && \
+    printf '#!/bin/sh\nexport DOTNET_BUNDLE_EXTRACT_BASE_DIR="${HERMES_HOME:-/opt/data}/.dotnet-extract"\nexec /opt/jjai/jjai-email-trigger onedrive "$@"\n' > /usr/local/bin/jjai-onedrive && \
+    chmod 755 /opt/jjai/start.sh /opt/jjai/jjai-email-trigger /usr/local/bin/jjai-onedrive && \
+    chmod -R a+rX /opt/jjai/skills
 EXPOSE 9120 9121
 ENTRYPOINT ["/opt/jjai/start.sh"]

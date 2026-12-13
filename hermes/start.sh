@@ -9,17 +9,18 @@ data="${HERMES_HOME:-/opt/data}"
 # Hermes runs as hermes; with root's HOME its tools resolved the default working directory to /root.
 export HOME="$data"
 export DOTNET_BUNDLE_EXTRACT_BASE_DIR="$data/.dotnet-extract"
-# The JJai workspace plugin and electricity-billing skill ship in the image and are refreshed on every start.
+# Prepare workspace, logs, and electricity-billing skill; remove legacy jjai-workspace plugin if present.
 install -d -o hermes -g hermes -m 700 "$data/workspace" "$data/workspace/inbox" "$data/logs" \
-    "$data/.dotnet-extract" "$data/plugins" "$data/plugins/jjai-workspace" \
-    "$data/skills/productivity/electricity-billing"
-install -o hermes -g hermes -m 600 /opt/jjai/plugins/jjai-workspace/plugin.yaml \
-    /opt/jjai/plugins/jjai-workspace/__init__.py "$data/plugins/jjai-workspace/"
+    "$data/.dotnet-extract" "$data/skills/productivity/electricity-billing"
+rm -rf "$data/plugins/jjai-workspace"
 if [ -f /opt/jjai/skills/electricity-billing/SKILL.md ]; then
     install -o hermes -g hermes -m 600 /opt/jjai/skills/electricity-billing/SKILL.md \
         "$data/skills/productivity/electricity-billing/SKILL.md"
 fi
-rm -rf "$data/plugins/jjai-workspace/__pycache__"
+if [ -x /opt/jjai/jjai-email-trigger ]; then
+    printf '#!/bin/sh\nexport DOTNET_BUNDLE_EXTRACT_BASE_DIR="${HERMES_HOME:-/opt/data}/.dotnet-extract"\nexec /opt/jjai/jjai-email-trigger onedrive "$@"\n' > /usr/local/bin/jjai-onedrive
+    chmod 755 /usr/local/bin/jjai-onedrive
+fi
 # ACA writes the MCP connectors attached at creation into root's Copilot config. The egress proxy adds the
 # group identity's token for their gateway URLs, so Hermes needs only the URLs. "adc" is the proxy itself.
 if [ -x /opt/jjai/jjai-email-trigger ]; then

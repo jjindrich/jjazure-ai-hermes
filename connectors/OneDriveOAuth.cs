@@ -23,7 +23,7 @@ internal static class OneDriveOAuth
         var result = await response.Content.ReadFromJsonAsync<JsonElement>(cancellation);
         if (!response.IsSuccessStatusCode)
         {
-            var code = PdfUploader.ReadString(result, "error");
+            var code = OneDriveClient.ReadString(result, "error");
             // error_codes holds numeric AADSTS codes only, so it is safe to log for diagnosis.
             int? aadsts = result.ValueKind == JsonValueKind.Object &&
                 result.TryGetProperty("error_codes", out var codes) && codes.ValueKind == JsonValueKind.Array &&
@@ -47,7 +47,7 @@ internal static class OneDriveOAuth
     }
 
     internal static string Require(JsonElement value, string name) =>
-        PdfUploader.ReadString(value, name) is { Length: > 0 } text
+        OneDriveClient.ReadString(value, name) is { Length: > 0 } text
             ? text : throw new InvalidOperationException($"Microsoft OAuth did not return {name}");
 }
 
@@ -102,7 +102,7 @@ internal sealed class OneDriveTokenSource(HttpClient http, string clientId, IRef
             }, cancellation);
             var token = OneDriveOAuth.Require(result, "access_token");
             var lifetime = OneDriveOAuth.Seconds(result, "expires_in");
-            if (PdfUploader.ReadString(result, "refresh_token") is { Length: > 0 } next && next != secret)
+            if (OneDriveClient.ReadString(result, "refresh_token") is { Length: > 0 } next && next != secret)
                 await store.WriteAsync(next, cancellation);
 
             expiresAt = DateTimeOffset.UtcNow.AddSeconds(lifetime - 60);
